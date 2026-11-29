@@ -1,10 +1,10 @@
 // @ts-nocheck
 import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from './supabaseClient';
-import { Camera as CapCamera, CameraResultType, CameraSource } from '@capacitor/camera';
+import { Camera as CapCamera } from '@capacitor/camera';
 import {
   Shield, Users, CreditCard, Wrench, Bell, Clock, LogOut,
-  KeyRound, Plus, AlertTriangle, Building2, Pencil, Check, X, Camera, Layers, Settings, Crown, UserPlus, Share2, Copy, ExternalLink, CheckCircle2, Home, UserCheck, UserMinus, Volume2, VolumeX, Phone, MessageCircle
+  KeyRound, Plus, AlertTriangle, Building2, Pencil, Check, X, Camera, Layers, Settings, Crown, UserPlus, Share2, Copy, ExternalLink, CheckCircle2, Home, UserCheck, UserMinus, Volume2, VolumeX, Phone, MessageCircle, ZoomIn
 } from 'lucide-react';
 
 const DEFAULT_AMENITIES = ['Clubhouse', 'Badminton Court', 'Gym', 'Guest Room'];
@@ -1138,7 +1138,7 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 3. RESIDENT DASHBOARD (VERIFIED PHONE SAVE + POLLS + DOORBELL + UPI) ==================== */
+/* ==================== 3. RESIDENT DASHBOARD (PHOTO POPUP + VERIFIED PHONE SAVE + POLLS + DOORBELL + UPI) ==================== */
 function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
@@ -1154,6 +1154,9 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   const [votes, setVotes] = useState([]);
   const [flatMembers, setFlatMembers] = useState([]);
   const [isRingingMuted, setIsRingingMuted] = useState(false);
+
+  // Enlarged Visitor Photo Lightbox Modal State
+  const [zoomedVisitor, setZoomedVisitor] = useState(null);
 
   // Own Phone Number Inline Edit
   const [editingMyPhone, setEditingMyPhone] = useState(false);
@@ -1386,6 +1389,9 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
 
   async function updateVisitorStatus(id, status) {
     await supabase.from('visitor_logs').update({ status }).eq('id', id);
+    if (zoomedVisitor?.id === id) {
+      setZoomedVisitor(null);
+    }
     fetchVisitors();
   }
 
@@ -1752,12 +1758,33 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                   {pendingVisitors.map((v) => (
                     <div key={v.id} className="bg-white p-3.5 rounded-xl border border-amber-200 flex flex-wrap items-center justify-between gap-3 shadow-sm">
                       <div className="flex items-center gap-3">
-                        {v.visitor_photo && <img src={v.visitor_photo} alt={v.visitor_name} className="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0" />}
+                        {v.visitor_photo && (
+                          <button
+                            type="button"
+                            onClick={() => setZoomedVisitor(v)}
+                            title="Tap to enlarge visitor photo"
+                            className="relative group shrink-0 rounded-xl overflow-hidden border-2 border-indigo-200 hover:border-indigo-500 focus:outline-none"
+                          >
+                            <img src={v.visitor_photo} alt={v.visitor_name} className="w-16 h-16 object-cover" />
+                            <span className="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[9px] font-semibold py-0.5 flex items-center justify-center gap-0.5">
+                              <ZoomIn className="w-2.5 h-2.5" /> View
+                            </span>
+                          </button>
+                        )}
                         <div>
                           <p className="font-semibold text-slate-900">
                             {v.visitor_name} <span className="text-xs px-2 py-0.5 bg-indigo-50 text-indigo-700 rounded-full font-medium">{v.visitor_type}</span>
                           </p>
                           <p className="text-xs text-slate-500">Vehicle: {v.vehicle_last4 || 'None'} • Waiting at gate</p>
+                          {v.visitor_photo && (
+                            <button
+                              type="button"
+                              onClick={() => setZoomedVisitor(v)}
+                              className="text-[11px] font-semibold text-indigo-600 hover:underline mt-0.5"
+                            >
+                              Tap photo to zoom
+                            </button>
+                          )}
                         </div>
                       </div>
                       <div className="grid grid-cols-3 sm:flex gap-2 w-full sm:w-auto">
@@ -1778,7 +1805,19 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                 {visitors.map((v) => (
                   <div key={v.id} className="py-3 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      {v.visitor_photo && <img src={v.visitor_photo} alt={v.visitor_name} className="w-10 h-10 rounded-lg object-cover border border-slate-200 shrink-0" />}
+                      {v.visitor_photo && (
+                        <button
+                          type="button"
+                          onClick={() => setZoomedVisitor(v)}
+                          title="Tap to view full photo"
+                          className="relative shrink-0 rounded-lg overflow-hidden border border-slate-300 hover:border-indigo-500 focus:outline-none"
+                        >
+                          <img src={v.visitor_photo} alt={v.visitor_name} className="w-11 h-11 object-cover" />
+                          <span className="absolute bottom-0 right-0 bg-slate-900/75 text-white p-0.5 rounded-tl">
+                            <ZoomIn className="w-2.5 h-2.5" />
+                          </span>
+                        </button>
+                      )}
                       <div className="min-w-0">
                         <p className="font-medium text-sm text-slate-900 truncate">
                           {v.visitor_name} <span className="text-xs text-slate-500">({v.visitor_type})</span>
@@ -1797,6 +1836,85 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                   </div>
                 ))}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Enlarged Visitor Photo Lightbox Modal */}
+      {zoomedVisitor && (
+        <div
+          onClick={() => setZoomedVisitor(null)}
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+          >
+            <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h4 className="font-bold text-base truncate">{zoomedVisitor.visitor_name}</h4>
+                <p className="text-xs text-slate-300">
+                  {zoomedVisitor.visitor_type} • Flat {zoomedVisitor.flat_number}
+                  {zoomedVisitor.vehicle_last4 ? ` • Vehicle: ${zoomedVisitor.vehicle_last4}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomedVisitor(null)}
+                className="p-1.5 bg-white/15 hover:bg-white/25 text-white rounded-lg shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="bg-black flex items-center justify-center max-h-[65vh] overflow-hidden">
+              <img
+                src={zoomedVisitor.visitor_photo}
+                alt={zoomedVisitor.visitor_name}
+                className="w-full max-h-[65vh] object-contain"
+              />
+            </div>
+
+            <div className="p-4 bg-white space-y-3">
+              <div className="flex items-center justify-between text-xs text-slate-500">
+                <span>Logged: {new Date(zoomedVisitor.entry_time).toLocaleString()}</span>
+                <span className="font-semibold text-slate-800">Status: {zoomedVisitor.status}</span>
+              </div>
+
+              {zoomedVisitor.status === 'Pending' ? (
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => updateVisitorStatus(zoomedVisitor.id, 'Approved')}
+                    className="py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl"
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateVisitorStatus(zoomedVisitor.id, 'Leave-at-Gate')}
+                    className="py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-xl"
+                  >
+                    Leave at Gate
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateVisitorStatus(zoomedVisitor.id, 'Denied')}
+                    className="py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-xl"
+                  >
+                    Deny
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setZoomedVisitor(null)}
+                  className="w-full py-2.5 bg-slate-900 text-white text-xs font-semibold rounded-xl"
+                >
+                  Close Photo
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -2088,7 +2206,6 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   );
 }
 
-/* ==================== 4. SECURITY GUARD DASHBOARD (ANDROID CAMERA STATE RECOVERY + FLAT DROPDOWN) ==================== */
 /* ==================== 4. SECURITY GUARD DASHBOARD (IN-APP LIVE CAMERA + LOCALSTORAGE DRAFT) ==================== */
 function SecurityDashboard({ profile }) {
   const storageKey = `gatemate_guard_draft_${profile.apartment_id}`;
@@ -2115,7 +2232,6 @@ function SecurityDashboard({ profile }) {
   const [photoData, setPhotoData] = useState(initialDraft.photoData || null);
   const [submitting, setSubmitting] = useState(false);
 
-  // In-app live camera viewfinder state (prevents Android from killing the Activity)
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const videoRef = useRef(null);
@@ -2158,7 +2274,6 @@ function SecurityDashboard({ profile }) {
   async function startLiveCamera() {
     setCameraError('');
     try {
-      // Request Android runtime CAMERA permission first if running inside Capacitor APK
       if (CapCamera?.requestPermissions) {
         await CapCamera.requestPermissions({ permissions: ['camera'] });
       }
@@ -2455,7 +2570,6 @@ function SecurityDashboard({ profile }) {
             </select>
             <input type="text" maxLength={4} placeholder="Vehicle Last 4 Digits" value={vehicle} onChange={(e) => setVehicle(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm" />
 
-            {/* Hidden fallback file input */}
             <input
               ref={fileInputRef}
               type="file"
@@ -2671,7 +2785,6 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
     }
     setCreatingPoll(true);
 
-    // Deactivate older active polls so the new poll becomes the active one
     await supabase
       .from('polls')
       .update({ is_active: false })
