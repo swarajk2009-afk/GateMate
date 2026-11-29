@@ -48,6 +48,70 @@ jobs:
           echo "Updating manifest: $MANIFEST"
           sed -i 's/<\/manifest>/<uses-permission android:name="android.permission.CAMERA" \/><uses-permission android:name="android.permission.VIBRATE" \/><uses-permission android:name="android.permission.POST_NOTIFICATIONS" \/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" \/><uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" \/><queries><intent><action android:name="android.intent.action.VIEW" \/><data android:scheme="upi" \/><\/intent><intent><action android:name="android.intent.action.VIEW" \/><data android:scheme="https" \/><\/intent><intent><action android:name="android.intent.action.DIAL" \/><\/intent><\/queries><\/manifest>/' "$MANIFEST"
 
+      - name: Generate and Apply Android Launcher Icon
+        run: |
+          python3 - << 'EOF'
+          import os, subprocess
+
+          # Use custom public/app-icon.png if uploaded, otherwise generate GateMate Shield PNG
+          src_icon = "/tmp/gatemate_icon_512.png"
+          if os.path.exists("public/app-icon.png"):
+              src_icon = "public/app-icon.png"
+              print("Using custom public/app-icon.png")
+          else:
+              print("Generating default GateMate Shield & Gate icon...")
+              svg = '''<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+                <defs>
+                  <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#312E81"/>
+                    <stop offset="100%" stop-color="#5B21B6"/>
+                  </linearGradient>
+                  <linearGradient id="shield" x1="10" y1="6" x2="54" y2="58" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#4F46E5"/>
+                    <stop offset="100%" stop-color="#7C3AED"/>
+                  </linearGradient>
+                  <linearGradient id="gold" x1="26" y1="31" x2="38" y2="44" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#FDE68A"/>
+                    <stop offset="100%" stop-color="#F59E0B"/>
+                  </linearGradient>
+                </defs>
+                <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+                <path d="M32 6L11 14.5V30C11 44 20 55.8 32 59C44 55.8 53 44 53 30V14.5L32 6Z" fill="url(#shield)" stroke="#FFFFFF" stroke-width="2.4"/>
+                <rect x="23" y="16" width="18" height="28" rx="2" fill="#FFFFFF"/>
+                <rect x="26.5" y="20" width="3.5" height="3.5" rx="0.8" fill="#4F46E5"/>
+                <rect x="34" y="20" width="3.5" height="3.5" rx="0.8" fill="#4F46E5"/>
+                <rect x="26.5" y="26.5" width="3.5" height="3.5" rx="0.8" fill="#4F46E5"/>
+                <rect x="34" y="26.5" width="3.5" height="3.5" rx="0.8" fill="#4F46E5"/>
+                <path d="M27 44V36C27 33.24 29.24 31 32 31C34.76 31 37 33.24 37 36V44H27Z" fill="url(#gold)"/>
+              </svg>'''
+              with open("/tmp/gatemate.svg", "w") as f:
+                  f.write(svg)
+              if subprocess.call(["which", "rsvg-convert"], stdout=subprocess.DEVNULL) == 0:
+                  subprocess.check_call(["rsvg-convert", "-w", "512", "-h", "512", "/tmp/gatemate.svg", "-o", src_icon])
+              else:
+                  subprocess.check_call(["convert", "-background", "none", "-resize", "512x512", "/tmp/gatemate.svg", src_icon])
+
+          # Remove adaptive mipmap-anydpi-v26 XMLs so Android uses our custom PNGs directly
+          anydpi = "android/app/src/main/res/mipmap-anydpi-v26"
+          if os.path.isdir(anydpi):
+              for fn in os.listdir(anydpi):
+                  os.remove(os.path.join(anydpi, fn))
+
+          densities = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, size in densities.items():
+              out_dir = f"android/app/src/main/res/{folder}"
+              os.makedirs(out_dir, exist_ok=True)
+              for target in ["ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"]:
+                  subprocess.check_call(["convert", src_icon, "-resize", f"{size}x{size}", os.path.join(out_dir, target)])
+          print("Android launcher icons updated successfully.")
+          EOF
+
       - name: Build Debug APK
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
