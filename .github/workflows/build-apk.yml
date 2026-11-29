@@ -29,7 +29,7 @@ jobs:
           npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6 @capacitor/camera@6 @capacitor/local-notifications@6 --legacy-peer-deps
           ./node_modules/.bin/vite build
 
-      - name: Configure Capacitor and Android platform
+      - name: Configure Capacitor, Manifest, and WebView Camera Permission
         run: |
           cat << 'EOF' > capacitor.config.json
           {
@@ -48,53 +48,59 @@ jobs:
           echo "Updating manifest: $MANIFEST"
           sed -i 's/<\/manifest>/<uses-permission android:name="android.permission.CAMERA" \/><uses-permission android:name="android.permission.VIBRATE" \/><uses-permission android:name="android.permission.POST_NOTIFICATIONS" \/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" \/><uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" \/><queries><intent><action android:name="android.intent.action.VIEW" \/><data android:scheme="upi" \/><\/intent><intent><action android:name="android.intent.action.VIEW" \/><data android:scheme="https" \/><\/intent><intent><action android:name="android.intent.action.DIAL" \/><\/intent><\/queries><\/manifest>/' "$MANIFEST"
 
+          MAIN_ACT=$(find android -name "MainActivity.java" | head -n 1)
+          echo "Updating MainActivity: $MAIN_ACT"
+          cat << 'EOF' > "$MAIN_ACT"
+          package com.loyalmates.gatemate;
+
+          import android.os.Bundle;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (this.bridge != null && this.bridge.getWebView() != null) {
+                      this.bridge.getWebView().setWebChromeClient(new WebChromeClient() {
+                          @Override
+                          public void onPermissionRequest(final PermissionRequest request) {
+                              runOnUiThread(() -> request.grant(request.getResources()));
+                          }
+                      });
+                  }
+              }
+          }
+          EOF
+
       - name: Generate and Apply Android Launcher Icon
         run: |
           python3 -m pip install --quiet pillow || true
           python3 - << 'EOF'
-          import os, zlib, struct
+          import os
           from PIL import Image, ImageDraw
 
           SIZE = 512
           if os.path.exists("public/app-icon.png"):
               base_img = Image.open("public/app-icon.png").convert("RGBA").resize((SIZE, SIZE), Image.LANCZOS)
-              print("Loaded custom public/app-icon.png")
           else:
-              print("Rendering GateMate Shield & Gate icon with Pillow...")
               base_img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
               draw = ImageDraw.Draw(base_img)
-
-              # Rounded Indigo/Violet Background
               draw.rounded_rectangle([16, 16, 496, 496], radius=110, fill=(49, 46, 129, 255))
-
-              # Shield Polygon
               shield_pts = [
-                  (256, 56),
-                  (104, 118),
-                  (104, 248),
-                  (132, 344),
-                  (188, 412),
-                  (256, 456),
-                  (324, 412),
-                  (380, 344),
-                  (408, 248),
-                  (408, 118),
+                  (256, 56), (104, 118), (104, 248), (132, 344),
+                  (188, 412), (256, 456), (324, 412), (380, 344),
+                  (408, 248), (408, 118),
               ]
               draw.polygon(shield_pts, fill=(91, 33, 182, 255), outline=(255, 255, 255, 255))
-
-              # White Apartment Building
               draw.rounded_rectangle([188, 140, 324, 360], radius=16, fill=(255, 255, 255, 255))
-
-              # Windows
               for wx in (212, 272):
                   for wy in (168, 218):
                       draw.rounded_rectangle([wx, wy, wx + 28, wy + 28], radius=5, fill=(79, 70, 229, 255))
-
-              # Golden Gate Arch
               draw.pieslice([216, 268, 296, 348], start=180, end=360, fill=(245, 158, 11, 255))
               draw.rectangle([216, 308, 296, 360], fill=(245, 158, 11, 255))
 
-          # Remove adaptive mipmap-anydpi-v26 XMLs so Android uses our custom PNGs directly
           anydpi = "android/app/src/main/res/mipmap-anydpi-v26"
           if os.path.isdir(anydpi):
               for fn in os.listdir(anydpi):
@@ -113,8 +119,6 @@ jobs:
               resized = base_img.resize((px, px), Image.LANCZOS)
               for target in ["ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"]:
                   resized.save(os.path.join(out_dir, target), "PNG")
-
-          print("Android launcher icons updated successfully.")
           EOF
 
       - name: Build Debug APK
