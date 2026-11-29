@@ -1,5 +1,5 @@
 // @ts-nocheck
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from './supabaseClient';
 import { Camera as CapCamera, CameraResultType, CameraSource } from '@capacitor/camera';
 import {
@@ -484,7 +484,10 @@ export default function App() {
           <ResidentDashboard
             profile={profile}
             apartment={apartment}
-            onProfileUpdated={() => fetchProfile(session.user)}
+            onProfileUpdated={(updatedProfile) => {
+              if (updatedProfile) setProfile(updatedProfile);
+              else fetchProfile(session.user);
+            }}
           />
         )}
         {profile.role === 'security' && (
@@ -1135,7 +1138,7 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 3. RESIDENT DASHBOARD (DYNAMIC POLLS + PHONE NUMBERS + DOORBELL + UPI) ==================== */
+/* ==================== 3. RESIDENT DASHBOARD (VERIFIED PHONE SAVE + POLLS + DOORBELL + UPI) ==================== */
 function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
@@ -1249,29 +1252,43 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       return;
     }
     setSavingMyPhone(true);
-    const { error } = await supabase
+    const { data: updatedRow, error } = await supabase
       .from('profiles')
       .update({ phone_number: cleaned })
-      .eq('id', profile.id);
+      .eq('id', profile.id)
+      .select()
+      .maybeSingle();
 
     if (error) {
       alert('Could not save phone number: ' + error.message);
+    } else if (!updatedRow) {
+      alert(
+        'Database permission (RLS) blocked updating your profile row. Please run the profiles UPDATE policy SQL in Supabase SQL Editor.'
+      );
     } else {
       setEditingMyPhone(false);
-      await fetchFlatMembers();
-      if (onProfileUpdated) onProfileUpdated();
+      setFlatMembers((prev) =>
+        prev.map((m) => (m.id === profile.id ? { ...m, phone_number: cleaned } : m))
+      );
+      if (onProfileUpdated) onProfileUpdated(updatedRow);
     }
     setSavingMyPhone(false);
   }
 
   async function approveFlatMember(member) {
-    const { error } = await supabase
+    const { data: updatedRow, error } = await supabase
       .from('profiles')
       .update({ is_approved: true })
       .eq('id', member.id)
-      .eq('flat_number', profile.flat_number);
-    if (error) alert('Could not approve member: ' + error.message);
-    else {
+      .eq('flat_number', profile.flat_number)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      alert('Could not approve member: ' + error.message);
+    } else if (!updatedRow) {
+      alert('Database permission (RLS) blocked approving this flatmate. Please run the profiles UPDATE policy SQL in Supabase.');
+    } else {
       if (member.phone_number) {
         sendApprovalWhatsApp(apartment?.name, member, false);
       }
@@ -1606,7 +1623,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                     disabled={savingMyPhone}
                     className="px-2.5 py-1.5 bg-emerald-600 text-white text-xs font-semibold rounded-lg shrink-0"
                   >
-                    Save
+                    {savingMyPhone ? '...' : 'Save'}
                   </button>
                   <button
                     type="button"
@@ -2071,18 +2088,54 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   );
 }
 
-/* ==================== 4. SECURITY GUARD DASHBOARD (REGISTERED FLAT DROPDOWN + ONE-TAP CALL) ==================== */
+/* ==================== 4. SECURITY GUARD DASHBOARD (ANDROID CAMERA STATE RECOVERY + FLAT DROPDOWN) ==================== */
+/* ==================== 4. SECURITY GUARD DASHBOARD (IN-APP LIVE CAMERA + LOCALSTORAGE DRAFT) ==================== */
 function SecurityDashboard({ profile }) {
+  const storageKey = `gatemate_guard_draft_${profile.apartment_id}`;
+
+  function loadSavedDraft() {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  const initialDraft = loadSavedDraft();
+
   const [visitors, setVisitors] = useState([]);
   const [registeredFlats, setRegisteredFlats] = useState([]);
   const [otpInput, setOtpInput] = useState('');
-  const [vName, setVName] = useState('');
-  const [vType, setVType] = useState('Delivery');
-  const [flatNo, setFlatNo] = useState('');
-  const [isManualFlat, setIsManualFlat] = useState(false);
-  const [vehicle, setVehicle] = useState('');
-  const [photoData, setPhotoData] = useState(null);
+  const [vName, setVName] = useState(initialDraft.vName || '');
+  const [vType, setVType] = useState(initialDraft.vType || 'Delivery');
+  const [flatNo, setFlatNo] = useState(initialDraft.flatNo || '');
+  const [isManualFlat, setIsManualFlat] = useState(Boolean(initialDraft.isManualFlat));
+  const [vehicle, setVehicle] = useState(initialDraft.vehicle || '');
+  const [photoData, setPhotoData] = useState(initialDraft.photoData || null);
   const [submitting, setSubmitting] = useState(false);
+
+  // In-app live camera viewfinder state (prevents Android from killing the Activity)
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({ vName, vType, flatNo, isManualFlat, vehicle, photoData })
+      );
+    } catch (err) {
+      console.warn('Could not cache draft in localStorage:', err);
+    }
+  }, [vName, vType, flatNo, isManualFlat, vehicle, photoData, storageKey]);
+
+  useEffect(() => {
+    return () => stopLiveCamera();
+  }, []);
 
   useEffect(() => {
     fetchVisitors();
@@ -2093,6 +2146,90 @@ function SecurityDashboard({ profile }) {
       .subscribe();
     return () => supabase.removeChannel(channel);
   }, [profile.apartment_id]);
+
+  function stopLiveCamera() {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    setCameraOpen(false);
+  }
+
+  async function startLiveCamera() {
+    setCameraError('');
+    try {
+      // Request Android runtime CAMERA permission first if running inside Capacitor APK
+      if (CapCamera?.requestPermissions) {
+        await CapCamera.requestPermissions({ permissions: ['camera'] });
+      }
+    } catch {}
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      fileInputRef.current?.click();
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setCameraOpen(true);
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+      }, 50);
+    } catch (err) {
+      console.warn('Live viewfinder unavailable, falling back to file capture:', err);
+      setCameraError('In-app camera blocked — opening standard picker...');
+      fileInputRef.current?.click();
+    }
+  }
+
+  function captureFromLiveVideo() {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const targetWidth = 400;
+    const aspect = (video.videoHeight || 300) / (video.videoWidth || 400);
+    const targetHeight = Math.round(targetWidth * aspect);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
+
+    const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.65);
+    setPhotoData(compressedDataUrl);
+    stopLiveCamera();
+  }
+
+  function handleFallbackFileSelect(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        const targetWidth = 400;
+        const scale = targetWidth / img.width;
+        const canvas = document.createElement('canvas');
+        canvas.width = targetWidth;
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        setPhotoData(canvas.toDataURL('image/jpeg', 0.65));
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  }
 
   async function fetchRegisteredFlats() {
     if (!profile.apartment_id) return;
@@ -2135,7 +2272,6 @@ function SecurityDashboard({ profile }) {
 
     setRegisteredFlats(list);
     if (list.length > 0) {
-      setIsManualFlat(false);
       setFlatNo((prev) => prev || list[0].flat);
     }
   }
@@ -2148,23 +2284,6 @@ function SecurityDashboard({ profile }) {
       .order('entry_time', { ascending: false })
       .limit(30);
     if (data) setVisitors(data);
-  }
-
-  async function handleTakePhoto() {
-    try {
-      const image = await CapCamera.getPhoto({
-        quality: 70,
-        width: 480,
-        allowEditing: false,
-        resultType: CameraResultType.DataUrl,
-        source: CameraSource.Camera,
-      });
-      if (image.dataUrl) {
-        setPhotoData(image.dataUrl);
-      }
-    } catch (err) {
-      console.warn('Camera cancelled or unavailable:', err);
-    }
   }
 
   async function verifyOtp(e) {
@@ -2206,6 +2325,9 @@ function SecurityDashboard({ profile }) {
     });
     if (error) alert('Error logging visitor: ' + error.message);
     else {
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {}
       setVName('');
       if (isManualFlat && registeredFlats.length > 0) {
         setIsManualFlat(false);
@@ -2213,6 +2335,7 @@ function SecurityDashboard({ profile }) {
       }
       setVehicle('');
       setPhotoData(null);
+      stopLiveCamera();
       fetchVisitors();
     }
     setSubmitting(false);
@@ -2332,23 +2455,69 @@ function SecurityDashboard({ profile }) {
             </select>
             <input type="text" maxLength={4} placeholder="Vehicle Last 4 Digits" value={vehicle} onChange={(e) => setVehicle(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm" />
 
+            {/* Hidden fallback file input */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={handleFallbackFileSelect}
+              className="hidden"
+            />
+
             <div>
-              {photoData ? (
+              {cameraOpen ? (
+                <div className="space-y-2 p-2 bg-slate-900 rounded-xl">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full h-44 object-cover rounded-lg bg-black"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={captureFromLiveVideo}
+                      className="py-2 bg-emerald-600 text-white text-xs font-bold rounded-lg shadow"
+                    >
+                      Capture Snap
+                    </button>
+                    <button
+                      type="button"
+                      onClick={stopLiveCamera}
+                      className="py-2 bg-slate-700 text-white text-xs font-semibold rounded-lg"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : photoData ? (
                 <div className="relative w-full">
                   <img src={photoData} alt="Visitor preview" className="w-full h-36 object-cover rounded-xl border border-slate-300" />
-                  <button type="button" onClick={() => setPhotoData(null)} className="absolute top-2 right-2 bg-red-600 text-white text-xs px-2.5 py-1 rounded-lg shadow">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPhotoData(null);
+                      startLiveCamera();
+                    }}
+                    className="absolute top-2 right-2 bg-red-600 text-white text-xs px-2.5 py-1 rounded-lg shadow"
+                  >
                     Retake
                   </button>
                 </div>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleTakePhoto}
-                  className="flex items-center justify-center gap-2 w-full py-2.5 px-3 border-2 border-dashed border-indigo-200 bg-indigo-50/40 rounded-xl text-sm font-medium text-indigo-700 hover:border-indigo-500 transition"
-                >
-                  <Camera className="w-4 h-4" />
-                  <span>Click Visitor Photo</span>
-                </button>
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={startLiveCamera}
+                    className="flex items-center justify-center gap-2 w-full py-2.5 px-3 border-2 border-dashed border-indigo-200 bg-indigo-50/40 rounded-xl text-sm font-medium text-indigo-700 hover:border-indigo-500 transition"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Click Visitor Photo</span>
+                  </button>
+                  {cameraError && <p className="text-[11px] text-amber-700">{cameraError}</p>}
+                </div>
               )}
             </div>
 
@@ -2544,13 +2713,19 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
       if (!hasApprovedPrimary) promotePrimary = true;
     }
 
-    const { error } = await supabase
+    const { data: updatedRow, error } = await supabase
       .from('profiles')
       .update({ is_approved: true, is_flat_primary: promotePrimary })
-      .eq('id', userToApprove.id);
+      .eq('id', userToApprove.id)
+      .select()
+      .maybeSingle();
 
     if (error) {
       alert('Failed to approve account: ' + error.message);
+      return;
+    }
+    if (!updatedRow) {
+      alert('Database permission (RLS) blocked approving this user. Please run the profiles UPDATE policy SQL in Supabase.');
       return;
     }
 
