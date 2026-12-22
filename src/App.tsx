@@ -441,7 +441,59 @@ async function uploadVisitorPhotoToStorage(dataUrl, apartmentId) {
   }
 }
 
-export default function App() {
+/* ==================== ERROR BOUNDARY (PREVENTS BLANK WHITE SCREEN) ==================== */
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Unexpected rendering error occurred.',
+    };
+  }
+
+  componentDidCatch(error, info) {
+    console.error('GateMate Render Error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 p-6 text-center">
+          <div className="max-w-md w-full bg-white p-6 rounded-2xl shadow-md border border-red-200 space-y-4">
+            <h2 className="text-lg font-bold text-red-700">Something went wrong loading the screen</h2>
+            <p className="text-xs text-slate-600 bg-red-50 border border-red-100 p-3 rounded-lg font-mono break-words">
+              {this.state.errorMessage}
+            </p>
+            <div className="flex gap-3 justify-center">
+              <button
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 bg-indigo-600 text-white text-sm font-semibold rounded-lg"
+              >
+                Reload App
+              </button>
+              <button
+                onClick={async () => {
+                  await supabase.auth.signOut();
+                  window.location.reload();
+                }}
+                className="px-4 py-2 border border-slate-300 text-slate-700 text-sm font-semibold rounded-lg"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function GateMateApp() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
   const [apartment, setApartment] = useState(null);
@@ -450,7 +502,6 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Inline editable Apartment Name (Admin only)
   const [isEditingName, setIsEditingName] = useState(false);
   const [draftName, setDraftName] = useState('');
   const [savingName, setSavingName] = useState(false);
@@ -566,7 +617,7 @@ export default function App() {
         .from('profiles')
         .insert({
           id: user.id,
-          full_name: meta.full_name || user.email.split('@')[0],
+          full_name: meta.full_name || user.email?.split('@')[0] || 'User',
           role,
           flat_number: normalizedFlat,
           apartment_id: meta.apartment_id || null,
@@ -803,6 +854,14 @@ export default function App() {
         )}
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <GateMateApp />
+    </AppErrorBoundary>
   );
 }
 
@@ -1451,9 +1510,9 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
 
 /* ==================== 3. RESIDENT DASHBOARD ==================== */
 function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProfileUpdated }) {
-  const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
-  const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
-  const categoriesList = apartment?.helpdesk_categories?.length ? apartment.helpdesk_categories : DEFAULT_CATEGORIES;
+  const amenitiesList = Array.isArray(apartment?.amenities) && apartment.amenities.length ? apartment.amenities : DEFAULT_AMENITIES;
+  const slotsList = Array.isArray(apartment?.amenity_slots) && apartment.amenity_slots.length ? apartment.amenity_slots : DEFAULT_SLOTS;
+  const categoriesList = Array.isArray(apartment?.helpdesk_categories) && apartment.helpdesk_categories.length ? apartment.helpdesk_categories : DEFAULT_CATEGORIES;
 
   const [tab, setTab] = useState('gate');
   const [visitors, setVisitors] = useState([]);
@@ -1509,13 +1568,17 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
     let appStateHandle = null;
     const CapApp = window?.Capacitor?.Plugins?.App;
     if (CapApp?.addListener) {
-      CapApp.addListener('appStateChange', ({ isActive }) => {
-        if (isActive) {
-          fetchVisitors();
-        }
-      }).then((h) => {
-        appStateHandle = h;
-      });
+      Promise.resolve(
+        CapApp.addListener('appStateChange', ({ isActive }) => {
+          if (isActive) {
+            fetchVisitors();
+          }
+        })
+      )
+        .then((h) => {
+          appStateHandle = h;
+        })
+        .catch(() => {});
     }
 
     const channel = supabase
@@ -1942,6 +2005,7 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
   const canManageFlatMembers = Boolean(profile.is_flat_primary || profile.resident_type === 'owner');
   const approvedFlatMembers = flatMembers.filter((m) => m.is_approved);
   const pendingFlatMembers = flatMembers.filter((m) => !m.is_approved);
+  const activePollOptions = Array.isArray(activePoll?.options) ? activePoll.options : [];
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -2657,7 +2721,7 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
               <>
                 <p className="text-sm text-slate-700 font-medium">{activePoll.question}</p>
                 <div className="space-y-2">
-                  {(activePoll.options || []).map((opt) => {
+                  {activePollOptions.map((opt) => {
                     const count = votes.filter((v) => v.option_selected === opt).length;
                     return (
                       <button
@@ -3170,9 +3234,9 @@ function SecurityDashboard({ profile }) {
 
 /* ==================== 5. ADMIN DASHBOARD ==================== */
 function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
-  const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
-  const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
-  const categoriesList = apartment?.helpdesk_categories?.length ? apartment.helpdesk_categories : DEFAULT_CATEGORIES;
+  const amenitiesList = Array.isArray(apartment?.amenities) && apartment.amenities.length ? apartment.amenities : DEFAULT_AMENITIES;
+  const slotsList = Array.isArray(apartment?.amenity_slots) && apartment.amenity_slots.length ? apartment.amenity_slots : DEFAULT_SLOTS;
+  const categoriesList = Array.isArray(apartment?.helpdesk_categories) && apartment.helpdesk_categories.length ? apartment.helpdesk_categories : DEFAULT_CATEGORIES;
 
   const [users, setUsers] = useState([]);
   const [invoices, setInvoices] = useState([]);
@@ -3829,6 +3893,7 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
             <p className="text-[11px] font-bold uppercase text-slate-500">Poll Results & History</p>
             {polls.map((p) => {
               const thisPollVotes = pollVotes.filter((v) => v.poll_id === p.id);
+              const optionsArr = Array.isArray(p.options) ? p.options : [];
               return (
                 <div key={p.id} className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2 text-xs">
                   <div className="flex items-start justify-between gap-2">
@@ -3849,7 +3914,7 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {(p.options || []).map((opt) => {
+                    {optionsArr.map((opt) => {
                       const cnt = thisPollVotes.filter((v) => v.option_selected === opt).length;
                       return (
                         <span key={opt} className="px-2.5 py-1 bg-white border border-slate-200 rounded-lg font-medium">
