@@ -17,7 +17,7 @@ const DEFAULT_SLOTS = [
 ];
 const DEFAULT_CATEGORIES = ['Plumbing', 'Electrical', 'Housekeeping', 'Lift / Common Area'];
 
-const URGENT_BELL_CHANNEL_ID = 'gatemate_call_ring_15s_v5';
+const URGENT_BELL_CHANNEL_ID = 'gatemate_call_ring_15s_v6';
 const GATE_ACTION_TYPE_ID = 'GATE_VISITOR_ACTION';
 const RINGTONE_SOUND_NAME = 'gate_ring_15s';
 const RING_DURATION_MS = 15000;
@@ -306,9 +306,9 @@ async function setupUrgentDoorbellChannel() {
       id: URGENT_BELL_CHANNEL_ID,
       name: 'GateMate 15s Incoming Call Ring',
       description: 'Rings for 15 seconds when a visitor arrives at the gate',
-      importance: 5,
-      visibility: 1,
-      sound: RINGTONE_SOUND_NAME,
+      importance: 5, // MAX importance heads-up alert + sound
+      visibility: 1, // Show on lockscreen
+      sound: RINGTONE_SOUND_NAME, // Plays android/app/src/main/res/raw/gate_ring_15s.wav
       vibration: true,
       lights: true,
       lightColor: '#4F46E5',
@@ -318,29 +318,43 @@ async function setupUrgentDoorbellChannel() {
   }
 }
 
-async function registerDevicePushToken(userId) {
+async function registerDevicePushToken(userId, onStatusChange) {
   try {
     if (!userId) return;
     await setupUrgentDoorbellChannel();
 
     const PushNotifications = window?.Capacitor?.Plugins?.PushNotifications;
-    if (!PushNotifications) return;
+    if (!PushNotifications) {
+      if (onStatusChange) onStatusChange('plugin_missing');
+      return;
+    }
 
     let permStatus = await PushNotifications.checkPermissions();
     if (permStatus.receive === 'prompt') {
       permStatus = await PushNotifications.requestPermissions();
     }
-    if (permStatus.receive !== 'granted') return;
+    if (permStatus.receive !== 'granted') {
+      if (onStatusChange) onStatusChange('permission_denied');
+      return;
+    }
 
     await PushNotifications.removeAllListeners();
 
     PushNotifications.addListener('registration', async (token) => {
       if (token?.value) {
-        await supabase
+        const { error } = await supabase
           .from('profiles')
           .update({ fcm_token: token.value })
           .eq('id', userId);
+        if (onStatusChange) {
+          onStatusChange(error ? 'db_error' : 'ready');
+        }
       }
+    });
+
+    PushNotifications.addListener('registrationError', (err) => {
+      console.error('FCM registration error:', err);
+      if (onStatusChange) onStatusChange('firebase_missing');
     });
 
     PushNotifications.addListener('pushNotificationReceived', () => {
@@ -354,6 +368,7 @@ async function registerDevicePushToken(userId) {
     await PushNotifications.register();
   } catch (err) {
     console.warn('Push token registration skipped:', err);
+    if (onStatusChange) onStatusChange('firebase_missing');
   }
 }
 
@@ -430,6 +445,7 @@ export default function App() {
   const [profile, setProfile] = useState(null);
   const [apartment, setApartment] = useState(null);
   const [apartmentsList, setApartmentsList] = useState([]);
+  const [pushStatus, setPushStatus] = useState('checking');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -572,7 +588,7 @@ export default function App() {
     loadedUserIdRef.current = user.id;
     setProfile(data);
     if (data?.id) {
-      registerDevicePushToken(data.id);
+      registerDevicePushToken(data.id, setPushStatus);
     }
     if (data?.apartment_id) {
       await fetchApartmentById(data.apartment_id);
@@ -766,6 +782,8 @@ export default function App() {
           <ResidentDashboard
             profile={profile}
             apartment={apartment}
+            pushStatus={pushStatus}
+            onRetryPush={() => registerDevicePushToken(profile.id, setPushStatus)}
             onProfileUpdated={(updatedProfile) => {
               if (updatedProfile) setProfile(updatedProfile);
               else fetchProfile(session.user);
@@ -1061,7 +1079,7 @@ function AuthScreen({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 2. SUPER USER (DEV) DASHBOARD (ISOLATED ADMIN SIGNUP) ==================== */
+/* ==================== 2. SUPER USER (DEV) DASHBOARD ==================== */
 function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   const [aptName, setAptName] = useState('');
   const [aptAddress, setAptAddress] = useState('');
@@ -1133,7 +1151,6 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
 
     const cleanedPhone = normalizePhoneInput(newAdminPhone);
 
-    // Non-persisting client prevents overwriting the Dev user's active auth session
     const isolatedAuthClient = createClient(supabase.supabaseUrl, supabase.supabaseKey, {
       auth: {
         persistSession: false,
@@ -1427,8 +1444,8 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 3. RESIDENT DASHBOARD (15S RING + STOP TOGGLE + CANCEL BOOKING + WHATSAPP PASS) ==================== */
-function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
+/* ==================== 3. RESIDENT DASHBOARD (WAKE-UP SYNC + PUSH DIAGNOSTIC + 15S RING) ==================== */
+function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProfileUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
   const categoriesList = apartment?.helpdesk_categories?.length ? apartment.helpdesk_categories : DEFAULT_CATEGORIES;
@@ -1478,6 +1495,28 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
 
   useEffect(() => {
     loadAllData();
+
+    // Immediately sync visitors when phone unlocks or app comes to foreground
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        fetchVisitors();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    let appStateHandle = null;
+    const CapApp = window?.Capacitor?.Plugins?.App;
+    if (CapApp?.addListener) {
+      CapApp.addListener('appStateChange', ({ isActive }) => {
+        if (isActive) {
+          fetchVisitors();
+        }
+      }).then((h) => {
+        appStateHandle = h;
+      });
+    }
+
     const channel = supabase
       .channel(`resident-gate-${profile.apartment_id}-${normalizedMyFlat}`)
       .on(
@@ -1506,8 +1545,12 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
         }
       )
       .subscribe();
+
     return () => {
       stopGateRing();
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      if (appStateHandle?.remove) appStateHandle.remove();
       supabase.removeChannel(channel);
     };
   }, [normalizedMyFlat, profile.apartment_id]);
@@ -1705,7 +1748,6 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
         .eq('apartment_id', profile.apartment_id)
         .eq('poll_id', pollData.id);
       if (voteData) {
-        // Deduplicate by flat_number so a flat is never double-counted
         const uniqueByFlat = Array.from(
           new Map(voteData.map((v) => [normalizeFlatNumber(v.flat_number), v])).values()
         );
@@ -1933,7 +1975,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
           <div className="space-y-6 h-fit">
             {/* Pre-Approve Visitor Card */}
             <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80 border-t-4 border-t-indigo-600">
-              <div className="flex items-center justify-between gap-2 mb-4">
+              <div className="flex items-center justify-between gap-2 mb-3">
                 <h3 className="font-bold text-slate-800 flex items-center gap-2">
                   <KeyRound className="w-4 h-4 text-indigo-600" /> Pre-Approve Visitor
                 </h3>
@@ -1951,6 +1993,30 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                   <span>{isTestRinging ? 'Stop Test Ring' : 'Test 15s Ring'}</span>
                 </button>
               </div>
+
+              {/* Background Push Notification Status Strip */}
+              <div className="mb-3 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-600">
+                  Closed-App Ring:{' '}
+                  <strong className={pushStatus === 'ready' ? 'text-emerald-700' : 'text-amber-700'}>
+                    {pushStatus === 'ready'
+                      ? 'Active (FCM Ready)'
+                      : pushStatus === 'permission_denied'
+                      ? 'Blocked in Phone Settings'
+                      : 'Needs Firebase Setup'}
+                  </strong>
+                </span>
+                {pushStatus !== 'ready' && onRetryPush && (
+                  <button
+                    type="button"
+                    onClick={onRetryPush}
+                    className="text-indigo-600 font-semibold hover:underline shrink-0"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+
               <form onSubmit={createPreApproval} className="space-y-3">
                 <input type="text" required placeholder="Visitor / Delivery Name" value={vName} onChange={(e) => setVName(e.target.value)} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" />
                 <select value={vType} onChange={(e) => setVType(e.target.value)} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white">
@@ -3109,7 +3175,7 @@ function SecurityDashboard({ profile }) {
   );
 }
 
-/* ==================== 5. ADMIN DASHBOARD (NORMALIZED FLATS + DEDUPED POLL VOTES + RECEIPTS) ==================== */
+/* ==================== 5. ADMIN DASHBOARD ==================== */
 function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
@@ -3120,7 +3186,6 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
   const [tickets, setTickets] = useState([]);
   const [notices, setNotices] = useState([]);
 
-  // Community Polls Management State
   const [polls, setPolls] = useState([]);
   const [pollVotes, setPollVotes] = useState([]);
   const [pollQuestion, setPollQuestion] = useState('');
@@ -3480,7 +3545,6 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
 
   return (
     <div className="space-y-6">
-      {/* UPI Payment Verification Queue */}
       {pendingUpiVerifications.length > 0 && (
         <div className="bg-gradient-to-r from-sky-50 to-indigo-50 p-5 rounded-2xl shadow-sm border border-sky-300">
           <h3 className="font-bold text-sky-950 mb-3 flex items-center gap-2">
@@ -3808,7 +3872,7 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
         )}
       </div>
 
-      {/* Society Members & Contact Directory (With Call + WhatsApp Confirmation) */}
+      {/* Society Members & Contact Directory */}
       <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80 border-t-4 border-t-indigo-500">
         <h3 className="font-bold text-slate-800 mb-3 flex items-center gap-2">
           <Phone className="w-4 h-4 text-indigo-600" /> Verified Society Directory ({verifiedUsers.length})
