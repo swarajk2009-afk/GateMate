@@ -1,10 +1,11 @@
 // @ts-nocheck
 import React, { useState, useEffect, useRef } from 'react';
+import { createClient } from '@supabase/supabase-js';
 import { supabase } from './supabaseClient';
 import { Camera as CapCamera } from '@capacitor/camera';
 import {
   Shield, Users, CreditCard, Wrench, Bell, Clock, LogOut,
-  KeyRound, Plus, AlertTriangle, Building2, Pencil, Check, X, Camera, Layers, Settings, Crown, UserPlus, Share2, Copy, ExternalLink, CheckCircle2, Home, UserCheck, UserMinus, Volume2, VolumeX, Phone, MessageCircle, ZoomIn
+  KeyRound, Plus, AlertTriangle, Building2, Pencil, Check, X, Camera, Layers, Settings, Crown, UserPlus, Share2, Copy, ExternalLink, CheckCircle2, Home, UserCheck, UserMinus, Volume2, VolumeX, Phone, MessageCircle, ZoomIn, Trash2
 } from 'lucide-react';
 
 const DEFAULT_AMENITIES = ['Clubhouse', 'Badminton Court', 'Gym', 'Guest Room'];
@@ -16,11 +17,56 @@ const DEFAULT_SLOTS = [
 ];
 const DEFAULT_CATEGORIES = ['Plumbing', 'Electrical', 'Housekeeping', 'Lift / Common Area'];
 
-const URGENT_BELL_CHANNEL_ID = 'gatemate_call_ring_30s_v4';
-const RINGTONE_SOUND_NAME = 'gate_ring_30s';
+const URGENT_BELL_CHANNEL_ID = 'gatemate_call_ring_15s_v5';
+const GATE_ACTION_TYPE_ID = 'GATE_VISITOR_ACTION';
+const RINGTONE_SOUND_NAME = 'gate_ring_15s';
+const RING_DURATION_MS = 15000;
+
 let sharedAudioCtx = null;
 let activeRingInterval = null;
 let activeRingTimeout = null;
+let localActionListenerRegistered = false;
+
+function normalizeFlatNumber(raw) {
+  return (raw || '').replace(/\s+/g, '').toUpperCase().trim();
+}
+
+function normalizePhoneInput(raw) {
+  return (raw || '').replace(/[^\d+]/g, '').trim();
+}
+
+function getCurrentBillingMonthLabel() {
+  return new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' });
+}
+
+function getTodayDateString() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function openExternalUrl(url) {
+  const isNativeCapacitor = Boolean(
+    window?.Capacitor?.isNativePlatform?.() || window?.Capacitor
+  );
+  if (isNativeCapacitor) {
+    window.location.href = url;
+  } else {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+function getNotificationIdFromVisitorId(visitorId) {
+  const str = String(visitorId || '');
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = (hash * 31 + str.charCodeAt(i)) | 0;
+  }
+  const positive = Math.abs(hash) % 900000;
+  return positive + 100000;
+}
 
 function shareNoticeToWhatsApp(apartmentName, title, body) {
   const message =
@@ -29,7 +75,41 @@ function shareNoticeToWhatsApp(apartmentName, title, body) {
     `${body.trim()}\n\n` +
     `_Sent via GateMate_`;
   const url = `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
-  window.open(url, '_blank', 'noopener,noreferrer');
+  openExternalUrl(url);
+}
+
+function shareVisitorPassToWhatsApp(apartmentName, flatNumber, visitor) {
+  const vehicleLine = visitor.vehicle_last4 ? `*Vehicle:* ${visitor.vehicle_last4}\n` : '';
+  const message =
+    `*${apartmentName || 'Society'} — Gate Entry Pass*\n\n` +
+    `Hello *${visitor.visitor_name}*,\n` +
+    `You have been pre-approved to visit *Flat ${flatNumber}*.\n\n` +
+    `*6-Digit Entry Passcode:* *${visitor.passcode}*\n` +
+    `*Visitor Type:* ${visitor.visitor_type}\n` +
+    `${vehicleLine}\n` +
+    `Please show this 6-digit passcode to the Security Guard at the main gate.\n\n` +
+    `_Sent via GateMate_`;
+  const url = `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
+  openExternalUrl(url);
+}
+
+function sendPaymentReceiptWhatsApp(apartmentName, invoice, residentPhone) {
+  const waPhone = formatWhatsAppPhone(residentPhone);
+  const total = Number(invoice.base_amount) + Number(invoice.late_fee || 0);
+  const message =
+    `*${apartmentName || 'Society'} — Maintenance Payment Receipt*\n\n` +
+    `*Flat Number:* ${invoice.flat_number}\n` +
+    `*Billing Month:* ${invoice.billing_month}\n` +
+    `*Amount Paid:* ₹${total}\n` +
+    `*UPI / UTR Ref:* ${invoice.razorpay_payment_id || 'Verified'}\n` +
+    `*Status:* PAID\n\n` +
+    `Thank you for your timely maintenance payment.\n` +
+    `_Generated via GateMate_`;
+
+  const url = waPhone
+    ? `https://api.whatsapp.com/send?phone=${waPhone}&text=${encodeURIComponent(message)}`
+    : `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
+  openExternalUrl(url);
 }
 
 function formatWhatsAppPhone(rawPhone) {
@@ -59,7 +139,7 @@ function sendApprovalWhatsApp(apartmentName, user, isPrimaryOwner) {
     `_Welcome to ${apartmentName || 'GateMate'}!_`;
 
   const url = `https://api.whatsapp.com/send?phone=${waPhone}&text=${encodeURIComponent(message)}`;
-  window.open(url, '_blank', 'noopener,noreferrer');
+  openExternalUrl(url);
   return true;
 }
 
@@ -85,10 +165,6 @@ function formatResidentTypeLabel(type) {
   return 'Owner';
 }
 
-function normalizePhoneInput(raw) {
-  return (raw || '').replace(/[^\d+]/g, '').trim();
-}
-
 function playDoorbellChime() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -104,7 +180,6 @@ function playDoorbellChime() {
     const ctx = sharedAudioCtx;
     const now = ctx.currentTime;
 
-    // Dynamics compressor + full gain for maximum phone speaker loudness
     const compressor = ctx.createDynamicsCompressor();
     compressor.threshold.setValueAtTime(-10, now);
     compressor.knee.setValueAtTime(8, now);
@@ -125,7 +200,6 @@ function playDoorbellChime() {
       const start = now + i * 0.14;
       const duration = 0.45;
 
-      // Primary chime tone
       const oscMain = ctx.createOscillator();
       const gainMain = ctx.createGain();
       oscMain.type = 'sine';
@@ -140,7 +214,6 @@ function playDoorbellChime() {
       oscMain.start(start);
       oscMain.stop(start + duration + 0.04);
 
-      // Bright octave harmonic overtone for clear mobile speaker projection
       const oscOvertone = ctx.createOscillator();
       const gainOvertone = ctx.createGain();
       oscOvertone.type = 'sine';
@@ -178,18 +251,18 @@ function stopGateRing() {
   }
 }
 
-function start30SecGateRing(minDurationMs = 16000) {
+function start15SecGateRing(durationMs = RING_DURATION_MS, onComplete) {
   stopGateRing();
   playDoorbellChime();
 
-  // Repeat Option 33 every 1.6s continuously for at least 30 seconds
   activeRingInterval = setInterval(() => {
     playDoorbellChime();
   }, 1600);
 
   activeRingTimeout = setTimeout(() => {
     stopGateRing();
-  }, minDurationMs);
+    if (onComplete) onComplete();
+  }, durationMs);
 }
 
 async function setupUrgentDoorbellChannel() {
@@ -198,13 +271,44 @@ async function setupUrgentDoorbellChannel() {
     if (!LocalNotifications) return;
 
     await LocalNotifications.requestPermissions();
+
+    if (LocalNotifications.registerActionTypes) {
+      await LocalNotifications.registerActionTypes({
+        types: [
+          {
+            id: GATE_ACTION_TYPE_ID,
+            actions: [
+              { id: 'APPROVE', title: 'Approve' },
+              { id: 'DENY', title: 'Deny', destructive: true },
+            ],
+          },
+        ],
+      });
+    }
+
+    if (!localActionListenerRegistered && LocalNotifications.addListener) {
+      localActionListenerRegistered = true;
+      LocalNotifications.addListener('localNotificationActionPerformed', async (event) => {
+        const visitorId = event?.notification?.extra?.visitorId;
+        const actionId = event?.actionId;
+        if (!visitorId) return;
+
+        if (actionId === 'APPROVE' || actionId === 'DENY') {
+          stopGateRing();
+          const newStatus = actionId === 'APPROVE' ? 'Approved' : 'Denied';
+          await supabase.from('visitor_logs').update({ status: newStatus }).eq('id', visitorId);
+          await cancelAndroidGateNotification(visitorId);
+        }
+      });
+    }
+
     await LocalNotifications.createChannel({
       id: URGENT_BELL_CHANNEL_ID,
-      name: 'GateMate 30s Incoming Call Ring',
-      description: 'Rings continuously for at least 30 seconds when a visitor arrives at the gate',
-      importance: 5, // MAX importance heads-up alert
-      visibility: 1, // Visible on lockscreen
-      sound: RINGTONE_SOUND_NAME, // Plays android/app/src/main/res/raw/gate_ring_30s.mp3 (or system default)
+      name: 'GateMate 15s Incoming Call Ring',
+      description: 'Rings for 15 seconds when a visitor arrives at the gate',
+      importance: 5,
+      visibility: 1,
+      sound: RINGTONE_SOUND_NAME,
       vibration: true,
       lights: true,
       lightColor: '#4F46E5',
@@ -230,7 +334,6 @@ async function registerDevicePushToken(userId) {
 
     await PushNotifications.removeAllListeners();
 
-    // Save FCM token in Supabase profiles so backend webhook can wake the closed app
     PushNotifications.addListener('registration', async (token) => {
       if (token?.value) {
         await supabase
@@ -240,14 +343,12 @@ async function registerDevicePushToken(userId) {
       }
     });
 
-    // Ring for at least 30 seconds when a push notification arrives
     PushNotifications.addListener('pushNotificationReceived', () => {
-      start30SecGateRing(16000);
+      start15SecGateRing(RING_DURATION_MS);
     });
 
-    // Ring for at least 30 seconds when user taps the background/lockscreen notification
     PushNotifications.addListener('pushNotificationActionPerformed', () => {
-      start30SecGateRing(16000);
+      start15SecGateRing(RING_DURATION_MS);
     });
 
     await PushNotifications.register();
@@ -263,22 +364,64 @@ async function triggerAndroidGateNotification(visitor) {
 
     await setupUrgentDoorbellChannel();
 
+    const notifId = getNotificationIdFromVisitorId(visitor.id);
+
     await LocalNotifications.schedule({
       notifications: [
         {
-          id: Math.floor(Date.now() % 1000000),
+          id: notifId,
           title: `📞 Gate Call: ${visitor.visitor_name}`,
           body: `${visitor.visitor_type} waiting for Flat ${visitor.flat_number}. Tap to Approve or Deny.`,
           channelId: URGENT_BELL_CHANNEL_ID,
+          actionTypeId: GATE_ACTION_TYPE_ID,
+          extra: { visitorId: visitor.id },
           schedule: { at: new Date(Date.now() + 100), allowWhileIdle: true },
           sound: RINGTONE_SOUND_NAME,
-          ongoing: true, // Keeps notification active on lockscreen until resident responds
+          ongoing: false,
+          autoCancel: true,
           smallIcon: 'ic_launcher',
         },
       ],
     });
   } catch (err) {
     console.warn('Native notification skipped in browser:', err);
+  }
+}
+
+async function cancelAndroidGateNotification(visitorId) {
+  try {
+    const LocalNotifications = window?.Capacitor?.Plugins?.LocalNotifications;
+    if (!LocalNotifications || !visitorId) return;
+
+    const notifId = getNotificationIdFromVisitorId(visitorId);
+    await LocalNotifications.cancel({ notifications: [{ id: notifId }] });
+  } catch (err) {
+    console.warn('Could not cancel native notification:', err);
+  }
+}
+
+async function uploadVisitorPhotoToStorage(dataUrl, apartmentId) {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return dataUrl;
+  try {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const filePath = `${apartmentId || 'general'}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
+
+    const { error: uploadError } = await supabase.storage
+      .from('visitor-photos')
+      .upload(filePath, blob, { contentType: 'image/jpeg', upsert: false });
+
+    if (uploadError) {
+      return dataUrl;
+    }
+
+    const { data: publicData } = supabase.storage
+      .from('visitor-photos')
+      .getPublicUrl(filePath);
+
+    return publicData?.publicUrl || dataUrl;
+  } catch {
+    return dataUrl;
   }
 }
 
@@ -295,19 +438,20 @@ export default function App() {
   const [draftName, setDraftName] = useState('');
   const [savingName, setSavingName] = useState(false);
 
+  const loadedUserIdRef = useRef(null);
+
   useEffect(() => {
     fetchAllApartments();
 
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      if (session) fetchProfile(session.user);
-      else setLoading(false);
-    });
-
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-      if (session) fetchProfile(session.user);
-      else {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, currentSession) => {
+      setSession(currentSession);
+      if (currentSession?.user) {
+        if (event === 'TOKEN_REFRESHED' && loadedUserIdRef.current === currentSession.user.id) {
+          return;
+        }
+        fetchProfile(currentSession.user);
+      } else {
+        loadedUserIdRef.current = null;
         setProfile(null);
         setApartment(null);
         setLoading(false);
@@ -382,7 +526,7 @@ export default function App() {
       const meta = user.user_metadata || {};
       const role = meta.role || 'resident';
       const normalizedFlat = role === 'resident' && meta.flat_number
-        ? meta.flat_number.toUpperCase().trim()
+        ? normalizeFlatNumber(meta.flat_number)
         : null;
       const residentType = role === 'resident' ? (meta.resident_type || 'owner') : null;
       const phoneNumber = meta.phone_number ? normalizePhoneInput(meta.phone_number) : null;
@@ -425,6 +569,7 @@ export default function App() {
       data = created;
     }
 
+    loadedUserIdRef.current = user.id;
     setProfile(data);
     if (data?.id) {
       registerDevicePushToken(data.id);
@@ -437,6 +582,7 @@ export default function App() {
 
   async function handleSignOut() {
     stopGateRing();
+    loadedUserIdRef.current = null;
     setIsEditingName(false);
     await supabase.auth.signOut();
   }
@@ -685,16 +831,23 @@ function AuthScreen({ apartmentsList, refreshApartments }) {
         return;
       }
 
+      const normalizedFlat = role === 'resident' ? normalizeFlatNumber(flatNumber) : null;
+      if (role === 'resident' && !normalizedFlat) {
+        setMessage('Please enter your Flat Number.');
+        setLoading(false);
+        return;
+      }
+
       const { error } = await supabase.auth.signUp({
         email,
         password,
         options: {
           data: {
-            full_name: fullName,
+            full_name: fullName.trim(),
             role,
             phone_number: cleanedPhone || null,
             apartment_id: role === 'dev' ? null : apartmentId,
-            flat_number: role === 'resident' ? flatNumber.toUpperCase().trim() : null,
+            flat_number: normalizedFlat,
             resident_type: role === 'resident' ? residentType : null,
           },
         },
@@ -908,7 +1061,7 @@ function AuthScreen({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 2. SUPER USER (DEV) DASHBOARD ==================== */
+/* ==================== 2. SUPER USER (DEV) DASHBOARD (ISOLATED ADMIN SIGNUP) ==================== */
 function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   const [aptName, setAptName] = useState('');
   const [aptAddress, setAptAddress] = useState('');
@@ -978,11 +1131,18 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
     }
     setCreatingAdmin(true);
 
-    const { data: currentSessionData } = await supabase.auth.getSession();
-    const devSession = currentSessionData?.session;
     const cleanedPhone = normalizePhoneInput(newAdminPhone);
 
-    const { data: signUpData, error } = await supabase.auth.signUp({
+    // Non-persisting client prevents overwriting the Dev user's active auth session
+    const isolatedAuthClient = createClient(supabase.supabaseUrl, supabase.supabaseKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+
+    const { data: signUpData, error } = await isolatedAuthClient.auth.signUp({
       email: newAdminEmail.trim(),
       password: newAdminPass,
       options: {
@@ -1006,13 +1166,6 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
         apartment_id: selectedAptForAdmin,
         is_approved: true,
       });
-
-      if (devSession) {
-        await supabase.auth.setSession({
-          access_token: devSession.access_token,
-          refresh_token: devSession.refresh_token,
-        });
-      }
 
       alert(`RWA Admin "${newAdminName}" created and approved!`);
       setNewAdminName('');
@@ -1274,7 +1427,7 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 3. RESIDENT DASHBOARD (30-SEC RINGTONE + PHOTO POPUP + PHONE + POLLS + UPI) ==================== */
+/* ==================== 3. RESIDENT DASHBOARD (15S RING + STOP TOGGLE + CANCEL BOOKING + WHATSAPP PASS) ==================== */
 function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
@@ -1290,6 +1443,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   const [votes, setVotes] = useState([]);
   const [flatMembers, setFlatMembers] = useState([]);
   const [isRingingMuted, setIsRingingMuted] = useState(false);
+  const [isTestRinging, setIsTestRinging] = useState(false);
 
   // Enlarged Visitor Photo Lightbox Modal State
   const [zoomedVisitor, setZoomedVisitor] = useState(null);
@@ -1320,45 +1474,72 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
     setMyPhoneDraft(profile.phone_number || '');
   }, [profile.phone_number]);
 
+  const normalizedMyFlat = normalizeFlatNumber(profile.flat_number);
+
   useEffect(() => {
     loadAllData();
     const channel = supabase
-      .channel(`resident-gate-${profile.apartment_id}-${profile.flat_number}`)
+      .channel(`resident-gate-${profile.apartment_id}-${normalizedMyFlat}`)
       .on(
         'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'visitor_logs', filter: `flat_number=eq.${profile.flat_number}` },
+        { event: 'INSERT', schema: 'public', table: 'visitor_logs', filter: `flat_number=eq.${normalizedMyFlat}` },
         (payload) => {
+          if (payload.new?.apartment_id !== profile.apartment_id) return;
           fetchVisitors();
           if (payload.new?.status === 'Pending') {
             setIsRingingMuted(false);
-            start30SecGateRing(16000);
+            setIsTestRinging(false);
+            start15SecGateRing(RING_DURATION_MS);
             triggerAndroidGateNotification(payload.new);
           }
         }
       )
       .on(
         'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'visitor_logs', filter: `flat_number=eq.${profile.flat_number}` },
-        () => fetchVisitors()
+        { event: 'UPDATE', schema: 'public', table: 'visitor_logs', filter: `flat_number=eq.${normalizedMyFlat}` },
+        (payload) => {
+          if (payload.new?.apartment_id !== profile.apartment_id) return;
+          fetchVisitors();
+          if (payload.new?.id && payload.new?.status !== 'Pending') {
+            cancelAndroidGateNotification(payload.new.id);
+          }
+        }
       )
       .subscribe();
     return () => {
       stopGateRing();
       supabase.removeChannel(channel);
     };
-  }, [profile.flat_number, profile.apartment_id]);
+  }, [normalizedMyFlat, profile.apartment_id]);
 
   const pendingVisitors = visitors.filter((v) => v.status === 'Pending');
 
   useEffect(() => {
-    if (pendingVisitors.length === 0 || isRingingMuted) {
+    if (pendingVisitors.length === 0) {
+      if (!isTestRinging) stopGateRing();
+      return;
+    }
+    if (isRingingMuted) {
       stopGateRing();
       return;
     }
 
-    start30SecGateRing(16000);
+    setIsTestRinging(false);
+    start15SecGateRing(RING_DURATION_MS);
     return () => stopGateRing();
   }, [pendingVisitors.length, isRingingMuted]);
+
+  function handleToggleTestRing() {
+    if (isTestRinging) {
+      stopGateRing();
+      setIsTestRinging(false);
+    } else {
+      setIsTestRinging(true);
+      start15SecGateRing(RING_DURATION_MS, () => {
+        setIsTestRinging(false);
+      });
+    }
+  }
 
   async function loadAllData() {
     fetchVisitors();
@@ -1371,12 +1552,12 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   }
 
   async function fetchFlatMembers() {
-    if (!profile.apartment_id || !profile.flat_number) return;
+    if (!profile.apartment_id || !normalizedMyFlat) return;
     const { data } = await supabase
       .from('profiles')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .eq('flat_number', profile.flat_number)
+      .eq('flat_number', normalizedMyFlat)
       .order('created_at', { ascending: true });
     if (data) setFlatMembers(data);
   }
@@ -1417,7 +1598,8 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       .from('profiles')
       .update({ is_approved: true })
       .eq('id', member.id)
-      .eq('flat_number', profile.flat_number)
+      .eq('apartment_id', profile.apartment_id)
+      .eq('flat_number', normalizedMyFlat)
       .select()
       .maybeSingle();
 
@@ -1435,7 +1617,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
 
   async function removeFlatMember(member) {
     const confirmed = window.confirm(
-      `Remove ${member.full_name} (${formatResidentTypeLabel(member.resident_type)}) from Flat ${profile.flat_number}?`
+      `Remove ${member.full_name} (${formatResidentTypeLabel(member.resident_type)}) from Flat ${normalizedMyFlat}?`
     );
     if (!confirmed) return;
 
@@ -1443,7 +1625,8 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       .from('profiles')
       .update({ is_approved: false })
       .eq('id', member.id)
-      .eq('flat_number', profile.flat_number);
+      .eq('apartment_id', profile.apartment_id)
+      .eq('flat_number', normalizedMyFlat);
     if (error) alert('Could not revoke access: ' + error.message);
     else fetchFlatMembers();
   }
@@ -1453,8 +1636,9 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       .from('visitor_logs')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .eq('flat_number', profile.flat_number)
-      .order('entry_time', { ascending: false });
+      .eq('flat_number', normalizedMyFlat)
+      .order('entry_time', { ascending: false })
+      .limit(50);
     if (data) setVisitors(data);
   }
 
@@ -1463,8 +1647,9 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       .from('maintenance_invoices')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .eq('flat_number', profile.flat_number)
-      .order('created_at', { ascending: false });
+      .eq('flat_number', normalizedMyFlat)
+      .order('created_at', { ascending: false })
+      .limit(50);
     if (data) setInvoices(data);
   }
 
@@ -1473,8 +1658,9 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       .from('helpdesk_tickets')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .eq('flat_number', profile.flat_number)
-      .order('created_at', { ascending: false });
+      .eq('flat_number', normalizedMyFlat)
+      .order('created_at', { ascending: false })
+      .limit(50);
     if (data) setTickets(data);
   }
 
@@ -1483,7 +1669,9 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       .from('amenity_bookings')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .order('booking_date', { ascending: true });
+      .gte('booking_date', getTodayDateString())
+      .order('booking_date', { ascending: true })
+      .limit(50);
     if (data) setBookings(data);
   }
 
@@ -1492,7 +1680,8 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       .from('notices')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(30);
     if (data) setNotices(data);
   }
 
@@ -1515,7 +1704,13 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
         .select('*')
         .eq('apartment_id', profile.apartment_id)
         .eq('poll_id', pollData.id);
-      if (voteData) setVotes(voteData);
+      if (voteData) {
+        // Deduplicate by flat_number so a flat is never double-counted
+        const uniqueByFlat = Array.from(
+          new Map(voteData.map((v) => [normalizeFlatNumber(v.flat_number), v])).values()
+        );
+        setVotes(uniqueByFlat);
+      }
     } else {
       setVotes([]);
     }
@@ -1523,7 +1718,13 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
 
   async function updateVisitorStatus(id, status) {
     stopGateRing();
-    await supabase.from('visitor_logs').update({ status }).eq('id', id);
+    setIsTestRinging(false);
+    await supabase
+      .from('visitor_logs')
+      .update({ status })
+      .eq('id', id)
+      .eq('apartment_id', profile.apartment_id);
+    await cancelAndroidGateNotification(id);
     if (zoomedVisitor?.id === id) {
       setZoomedVisitor(null);
     }
@@ -1533,19 +1734,33 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   async function createPreApproval(e) {
     e.preventDefault();
     const passcode = Math.floor(100000 + Math.random() * 900000).toString();
-    await supabase.from('visitor_logs').insert({
-      apartment_id: profile.apartment_id,
-      visitor_name: vName,
-      visitor_type: vType,
-      flat_number: profile.flat_number,
-      vehicle_last4: vVehicle || null,
-      passcode,
-      status: 'Approved',
-      logged_by: profile.id,
-    });
+    const { data: inserted, error } = await supabase
+      .from('visitor_logs')
+      .insert({
+        apartment_id: profile.apartment_id,
+        visitor_name: vName.trim(),
+        visitor_type: vType,
+        flat_number: normalizedMyFlat,
+        vehicle_last4: vVehicle.trim() || null,
+        passcode,
+        status: 'Approved',
+        logged_by: profile.id,
+      })
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      alert('Could not generate pass: ' + error.message);
+      return;
+    }
+
     setVName('');
     setVVehicle('');
     fetchVisitors();
+
+    if (inserted) {
+      shareVisitorPassToWhatsApp(apartment?.name, normalizedMyFlat, inserted);
+    }
   }
 
   function openUpiPaymentModal(invoice) {
@@ -1564,7 +1779,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       upiId: apartment.upi_id,
       payeeName: apartment.name,
       amount: total,
-      flatNumber: profile.flat_number,
+      flatNumber: normalizedMyFlat,
       billingMonth: invoice.billing_month,
     });
     launchUpiIntent(upiUrl);
@@ -1597,7 +1812,8 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
         razorpay_payment_id: cleanedUtr,
         paid_at: new Date().toISOString(),
       })
-      .eq('id', activePayInvoice.id);
+      .eq('id', activePayInvoice.id)
+      .eq('apartment_id', profile.apartment_id);
 
     if (error) {
       alert('Failed to submit UTR: ' + error.message);
@@ -1614,9 +1830,9 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
     e.preventDefault();
     await supabase.from('helpdesk_tickets').insert({
       apartment_id: profile.apartment_id,
-      flat_number: profile.flat_number,
+      flat_number: normalizedMyFlat,
       category: tCategory,
-      description: tDesc,
+      description: tDesc.trim(),
     });
     setTDesc('');
     fetchTickets();
@@ -1624,6 +1840,11 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
 
   async function bookAmenity(e) {
     e.preventDefault();
+    if (bDate < getTodayDateString()) {
+      alert('Please choose today or a future date for your reservation.');
+      return;
+    }
+
     const sameDayBookings = bookings.filter((b) => b.amenity_name === amenity && b.booking_date === bDate);
     const isFullDayRequest = bSlot.toLowerCase().includes('full day');
     const hasFullDayBooked = sameDayBookings.some((b) => b.time_slot.toLowerCase().includes('full day'));
@@ -1639,9 +1860,26 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
       amenity_name: amenity,
       booking_date: bDate,
       time_slot: bSlot,
-      flat_number: profile.flat_number,
+      flat_number: normalizedMyFlat,
     });
     if (error) alert('This slot is already booked by another flat!');
+    else fetchBookings();
+  }
+
+  async function cancelBooking(booking) {
+    const confirmed = window.confirm(
+      `Cancel your ${booking.amenity_name} reservation on ${booking.booking_date} (${booking.time_slot})?`
+    );
+    if (!confirmed) return;
+
+    const { error } = await supabase
+      .from('amenity_bookings')
+      .delete()
+      .eq('id', booking.id)
+      .eq('apartment_id', profile.apartment_id)
+      .eq('flat_number', normalizedMyFlat);
+
+    if (error) alert('Could not cancel booking: ' + error.message);
     else fetchBookings();
   }
 
@@ -1650,14 +1888,14 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
     const { error } = await supabase.from('poll_votes').insert({
       apartment_id: profile.apartment_id,
       poll_id: activePoll.id,
-      flat_number: profile.flat_number,
+      flat_number: normalizedMyFlat,
       option_selected: option,
     });
     if (error) alert('Your flat has already voted in this poll.');
     else fetchActivePollAndVotes();
   }
 
-  const myFlatVoted = votes.some((v) => v.flat_number === profile.flat_number);
+  const myFlatVoted = votes.some((v) => normalizeFlatNumber(v.flat_number) === normalizedMyFlat);
   const canManageFlatMembers = Boolean(profile.is_flat_primary || profile.resident_type === 'owner');
   const approvedFlatMembers = flatMembers.filter((m) => m.is_approved);
   const pendingFlatMembers = flatMembers.filter((m) => !m.is_approved);
@@ -1701,12 +1939,16 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                 </h3>
                 <button
                   type="button"
-                  onClick={() => start30SecGateRing(16000)}
-                  title="Test 30-Second Ringtone & Unlock Audio"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold rounded-lg border border-indigo-200"
+                  onClick={handleToggleTestRing}
+                  title="Test 15-Second Ringtone & Unlock Audio"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg border transition ${
+                    isTestRinging
+                      ? 'bg-red-600 text-white border-red-600'
+                      : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
+                  }`}
                 >
-                  <Volume2 className="w-3.5 h-3.5" />
-                  <span>Test Ring</span>
+                  {isTestRinging ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  <span>{isTestRinging ? 'Stop Test Ring' : 'Test 15s Ring'}</span>
                 </button>
               </div>
               <form onSubmit={createPreApproval} className="space-y-3">
@@ -1719,7 +1961,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                 </select>
                 <input type="text" maxLength={4} placeholder="Vehicle Last 4 Digits (Optional)" value={vVehicle} onChange={(e) => setVVehicle(e.target.value)} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" />
                 <button className="w-full py-2.5 bg-indigo-600 text-white text-sm font-semibold rounded-lg hover:bg-indigo-700 shadow-sm">
-                  Generate 6-Digit Entry Pass
+                  Generate Pass & Share on WhatsApp
                 </button>
               </form>
             </div>
@@ -1728,7 +1970,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
             <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80 border-t-4 border-t-violet-600 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="font-bold text-slate-800 flex items-center gap-2 text-sm">
-                  <Home className="w-4 h-4 text-violet-600" /> My Flat ({profile.flat_number}) Members
+                  <Home className="w-4 h-4 text-violet-600" /> My Flat ({normalizedMyFlat}) Members
                 </h3>
                 <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-violet-100 text-violet-800">
                   {approvedFlatMembers.length} Active
@@ -1864,7 +2106,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                 ))}
               </div>
               <p className="text-[11px] text-slate-500 pt-1">
-                Family members & tenants can sign up using Flat <strong>{profile.flat_number}</strong> to share gate alerts & bills.
+                Family members & tenants can sign up using Flat <strong>{normalizedMyFlat}</strong> to share gate alerts & bills.
               </p>
             </div>
           </div>
@@ -1882,7 +2124,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                       const nextMute = !isRingingMuted;
                       setIsRingingMuted(nextMute);
                       if (nextMute) stopGateRing();
-                      else start30SecGateRing(16000);
+                      else start15SecGateRing(RING_DURATION_MS);
                     }}
                     className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg border transition ${
                       isRingingMuted
@@ -1939,7 +2181,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
             )}
 
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5">
-              <h3 className="font-bold text-slate-800 mb-4">Recent Gate Activity for {profile.flat_number}</h3>
+              <h3 className="font-bold text-slate-800 mb-4">Recent Gate Activity for {normalizedMyFlat}</h3>
               <div className="divide-y divide-slate-100">
                 {visitors.length === 0 && <p className="text-sm text-slate-500 py-4">No visitor logs yet.</p>}
                 {visitors.map((v) => (
@@ -1967,12 +2209,25 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                         </p>
                       </div>
                     </div>
-                    <span className={`shrink-0 text-xs font-semibold px-2.5 py-1 rounded-full ${
-                      v.status === 'Approved' || v.status === 'Checked-In' ? 'bg-emerald-100 text-emerald-700' :
-                      v.status === 'Denied' ? 'bg-red-100 text-red-700' : 'bg-slate-100 text-slate-700'
-                    }`}>
-                      {v.status}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {v.passcode && v.status === 'Approved' && (
+                        <button
+                          type="button"
+                          onClick={() => shareVisitorPassToWhatsApp(apartment?.name, normalizedMyFlat, v)}
+                          title="Share 6-Digit Passcode on WhatsApp"
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold rounded-lg"
+                        >
+                          <Share2 className="w-3 h-3" />
+                          <span className="hidden sm:inline">Share Pass</span>
+                        </button>
+                      )}
+                      <span className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
+                        v.status === 'Approved' || v.status === 'Checked-In' ? 'bg-emerald-100 text-emerald-700' :
+                        v.status === 'Denied' ? 'bg-red-100 text-red-700' : 'bg-slate-100 text-slate-700'
+                      }`}>
+                        {v.status}
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2064,7 +2319,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
         <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 border-t-4 border-t-emerald-500 p-4 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <div>
-              <h3 className="font-bold text-slate-800">Maintenance Invoices — Flat {profile.flat_number}</h3>
+              <h3 className="font-bold text-slate-800">Maintenance Invoices — Flat {normalizedMyFlat}</h3>
               {apartment?.upi_id && (
                 <p className="text-xs text-slate-500 mt-0.5">
                   Society UPI ID: <span className="font-mono font-semibold text-indigo-700">{apartment.upi_id}</span> (Zero Gateway Fee)
@@ -2145,7 +2400,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
               <div>
                 <h3 className="font-bold text-lg text-slate-900">Pay Society Maintenance</h3>
                 <p className="text-xs text-slate-500">
-                  Flat {profile.flat_number} • {activePayInvoice.billing_month}
+                  Flat {normalizedMyFlat} • {activePayInvoice.billing_month}
                 </p>
               </div>
               <button
@@ -2266,7 +2521,14 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
               <select value={amenity} onChange={(e) => setAmenity(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm bg-white">
                 {amenitiesList.map((am) => <option key={am} value={am}>{am}</option>)}
               </select>
-              <input type="date" required value={bDate} onChange={(e) => setBDate(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm" />
+              <input
+                type="date"
+                required
+                min={getTodayDateString()}
+                value={bDate}
+                onChange={(e) => setBDate(e.target.value)}
+                className="w-full px-3 py-2 border rounded-lg text-sm"
+              />
               <select value={bSlot} onChange={(e) => setBSlot(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm bg-white">
                 {slotsList.map((sl) => <option key={sl} value={sl}>{sl}</option>)}
               </select>
@@ -2274,12 +2536,27 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
             </form>
             <div className="pt-4 border-t space-y-2">
               <h4 className="text-xs font-bold uppercase text-slate-500">Upcoming Society Bookings</h4>
-              {bookings.map((b) => (
-                <div key={b.id} className="p-2.5 bg-slate-50 rounded-xl text-xs flex justify-between gap-2">
-                  <span className="font-semibold text-indigo-700">{b.amenity_name} ({b.flat_number})</span>
-                  <span className="text-slate-600 text-right">{b.booking_date} • {b.time_slot}</span>
-                </div>
-              ))}
+              {bookings.length === 0 && <p className="text-xs text-slate-500">No upcoming reservations.</p>}
+              {bookings.map((b) => {
+                const isMyFlatBooking = normalizeFlatNumber(b.flat_number) === normalizedMyFlat;
+                return (
+                  <div key={b.id} className="p-2.5 bg-slate-50 rounded-xl text-xs flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-indigo-700 truncate">{b.amenity_name} ({b.flat_number})</p>
+                      <p className="text-slate-600">{b.booking_date} • {b.time_slot}</p>
+                    </div>
+                    {isMyFlatBooking && (
+                      <button
+                        type="button"
+                        onClick={() => cancelBooking(b)}
+                        className="shrink-0 px-2 py-1 text-red-600 hover:bg-red-50 border border-red-200 rounded-lg font-semibold"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -2335,7 +2612,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                   })}
                 </div>
                 {myFlatVoted && (
-                  <p className="text-xs text-emerald-600 font-semibold">✓ Flat {profile.flat_number} has voted.</p>
+                  <p className="text-xs text-emerald-600 font-semibold">✓ Flat {normalizedMyFlat} has voted.</p>
                 )}
               </>
             )}
@@ -2346,7 +2623,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   );
 }
 
-/* ==================== 4. SECURITY GUARD DASHBOARD (IN-APP LIVE CAMERA + LOCALSTORAGE DRAFT) ==================== */
+/* ==================== 4. SECURITY GUARD DASHBOARD (APARTMENT-FILTERED REALTIME + STORAGE UPLOAD) ==================== */
 function SecurityDashboard({ profile }) {
   const storageKey = `gatemate_guard_draft_${profile.apartment_id}`;
 
@@ -2394,11 +2671,16 @@ function SecurityDashboard({ profile }) {
   }, []);
 
   useEffect(() => {
+    if (!profile.apartment_id) return;
     fetchVisitors();
     fetchRegisteredFlats();
     const channel = supabase
       .channel(`guard-gate-${profile.apartment_id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'visitor_logs' }, () => fetchVisitors())
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'visitor_logs', filter: `apartment_id=eq.${profile.apartment_id}` },
+        () => fetchVisitors()
+      )
       .subscribe();
     return () => supabase.removeChannel(channel);
   }, [profile.apartment_id]);
@@ -2505,15 +2787,15 @@ function SecurityDashboard({ profile }) {
     const grouped = new Map();
 
     (resData || []).forEach((row) => {
-      if (!row.flat_number) return;
-      const flatKey = row.flat_number.toUpperCase().trim();
+      const flatKey = normalizeFlatNumber(row.flat_number);
+      if (!flatKey) return;
       if (!grouped.has(flatKey)) grouped.set(flatKey, []);
       grouped.get(flatKey).push(row);
     });
 
     (invData || []).forEach((row) => {
-      if (!row.flat_number) return;
-      const flatKey = row.flat_number.toUpperCase().trim();
+      const flatKey = normalizeFlatNumber(row.flat_number);
+      if (!flatKey) return;
       if (!grouped.has(flatKey)) grouped.set(flatKey, []);
     });
 
@@ -2549,13 +2831,17 @@ function SecurityDashboard({ profile }) {
       .eq('apartment_id', profile.apartment_id)
       .eq('passcode', otpInput.trim())
       .eq('status', 'Approved')
-      .single();
+      .maybeSingle();
 
     if (!data) {
       alert('Invalid or already used 6-digit passcode!');
       return;
     }
-    await supabase.from('visitor_logs').update({ status: 'Checked-In' }).eq('id', data.id);
+    await supabase
+      .from('visitor_logs')
+      .update({ status: 'Checked-In' })
+      .eq('id', data.id)
+      .eq('apartment_id', profile.apartment_id);
     alert(`Verified! ${data.visitor_name} for Flat ${data.flat_number} checked in.`);
     setOtpInput('');
     fetchVisitors();
@@ -2563,18 +2849,24 @@ function SecurityDashboard({ profile }) {
 
   async function logSpotVisitor(e) {
     e.preventDefault();
-    if (!flatNo.trim()) {
+    const cleanedFlat = normalizeFlatNumber(flatNo);
+    if (!cleanedFlat) {
       alert('Please select or enter a valid Flat Number.');
       return;
     }
     setSubmitting(true);
+
+    const finalPhotoUrl = photoData
+      ? await uploadVisitorPhotoToStorage(photoData, profile.apartment_id)
+      : null;
+
     const { error } = await supabase.from('visitor_logs').insert({
       apartment_id: profile.apartment_id,
-      visitor_name: vName,
+      visitor_name: vName.trim(),
       visitor_type: vType,
-      flat_number: flatNo.toUpperCase().trim(),
-      vehicle_last4: vehicle || null,
-      visitor_photo: photoData || null,
+      flat_number: cleanedFlat,
+      vehicle_last4: vehicle.trim() || null,
+      visitor_photo: finalPhotoUrl,
       status: 'Pending',
       logged_by: profile.id,
     });
@@ -2599,12 +2891,16 @@ function SecurityDashboard({ profile }) {
   async function changeStatus(id, status) {
     const payload = { status };
     if (status === 'Checked-Out') payload.exit_time = new Date().toISOString();
-    await supabase.from('visitor_logs').update(payload).eq('id', id);
+    await supabase
+      .from('visitor_logs')
+      .update(payload)
+      .eq('id', id)
+      .eq('apartment_id', profile.apartment_id);
     fetchVisitors();
   }
 
   const selectedFlatObj = registeredFlats.find(
-    (item) => item.flat === flatNo.toUpperCase().trim()
+    (item) => item.flat === normalizeFlatNumber(flatNo)
   );
 
   return (
@@ -2813,7 +3109,7 @@ function SecurityDashboard({ profile }) {
   );
 }
 
-/* ==================== 5. ADMIN DASHBOARD (POLL MANAGEMENT + WHATSAPP APPROVAL + UPI) ==================== */
+/* ==================== 5. ADMIN DASHBOARD (NORMALIZED FLATS + DEDUPED POLL VOTES + RECEIPTS) ==================== */
 function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
@@ -2834,7 +3130,7 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
   const [billingMode, setBillingMode] = useState('bulk');
   const [invFlat, setInvFlat] = useState('');
   const [extraFlats, setExtraFlats] = useState('');
-  const [invMonth, setInvMonth] = useState('December 2026');
+  const [invMonth, setInvMonth] = useState(() => getCurrentBillingMonthLabel());
   const [invAmount, setInvAmount] = useState('3500');
   const [sendingInv, setSendingInv] = useState(false);
 
@@ -2878,7 +3174,8 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
       .from('maintenance_invoices')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(100);
     if (data) setInvoices(data);
   }
 
@@ -2887,7 +3184,8 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
       .from('helpdesk_tickets')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(50);
     if (data) setTickets(data);
   }
 
@@ -2896,7 +3194,8 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
       .from('notices')
       .select('*')
       .eq('apartment_id', profile.apartment_id)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(30);
     if (data) setNotices(data);
   }
 
@@ -2913,7 +3212,14 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
         .eq('apartment_id', profile.apartment_id),
     ]);
     if (pData) setPolls(pData);
-    if (vData) setPollVotes(vData);
+    if (vData) {
+      const uniqueVotes = Array.from(
+        new Map(
+          vData.map((v) => [`${v.poll_id}_${normalizeFlatNumber(v.flat_number)}`, v])
+        ).values()
+      );
+      setPollVotes(uniqueVotes);
+    }
   }
 
   async function createCommunityPoll(e) {
@@ -2949,17 +3255,23 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
   }
 
   async function closeCommunityPoll(pollId) {
-    await supabase.from('polls').update({ is_active: false }).eq('id', pollId);
+    await supabase
+      .from('polls')
+      .update({ is_active: false })
+      .eq('id', pollId)
+      .eq('apartment_id', profile.apartment_id);
     fetchPolls();
   }
 
   async function approveUser(userToApprove) {
     let promotePrimary = userToApprove.is_flat_primary;
-    if (userToApprove.role === 'resident' && userToApprove.flat_number && userToApprove.resident_type === 'owner') {
+    const targetFlat = normalizeFlatNumber(userToApprove.flat_number);
+
+    if (userToApprove.role === 'resident' && targetFlat && userToApprove.resident_type === 'owner') {
       const hasApprovedPrimary = users.some(
         (u) =>
           u.id !== userToApprove.id &&
-          u.flat_number === userToApprove.flat_number &&
+          normalizeFlatNumber(u.flat_number) === targetFlat &&
           u.is_approved &&
           u.is_flat_primary
       );
@@ -2968,8 +3280,13 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
 
     const { data: updatedRow, error } = await supabase
       .from('profiles')
-      .update({ is_approved: true, is_flat_primary: promotePrimary })
+      .update({
+        is_approved: true,
+        is_flat_primary: promotePrimary,
+        flat_number: targetFlat || userToApprove.flat_number,
+      })
       .eq('id', userToApprove.id)
+      .eq('apartment_id', profile.apartment_id)
       .select()
       .maybeSingle();
 
@@ -2985,20 +3302,57 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
     await fetchUsers();
 
     if (userToApprove.phone_number) {
-      sendApprovalWhatsApp(apartment?.name, userToApprove, promotePrimary);
+      sendApprovalWhatsApp(apartment?.name, { ...userToApprove, flat_number: targetFlat }, promotePrimary);
     }
   }
 
-  async function verifyUpiPayment(invoiceId) {
+  function getFlatResidentPhone(flatNumber) {
+    const cleanedFlat = normalizeFlatNumber(flatNumber);
+    if (!cleanedFlat) return '';
+    const flatMembers = users.filter(
+      (u) =>
+        u.role === 'resident' &&
+        u.is_approved &&
+        normalizeFlatNumber(u.flat_number) === cleanedFlat &&
+        u.phone_number
+    );
+    const primary = flatMembers.find((u) => u.is_flat_primary) || flatMembers[0];
+    return primary?.phone_number || '';
+  }
+
+  async function verifyUpiPayment(invoice) {
     const { error } = await supabase
       .from('maintenance_invoices')
       .update({
         status: 'Paid',
         paid_at: new Date().toISOString(),
       })
-      .eq('id', invoiceId);
+      .eq('id', invoice.id)
+      .eq('apartment_id', profile.apartment_id);
 
-    if (error) alert('Error verifying payment: ' + error.message);
+    if (error) {
+      alert('Error verifying payment: ' + error.message);
+      return;
+    }
+
+    fetchInvoices();
+    const phone = getFlatResidentPhone(invoice.flat_number);
+    sendPaymentReceiptWhatsApp(apartment?.name, { ...invoice, status: 'Paid' }, phone);
+  }
+
+  async function deleteInvoice(invoice) {
+    const confirmed = window.confirm(
+      `Delete invoice for Flat ${invoice.flat_number} (${invoice.billing_month} - ₹${invoice.base_amount})?`
+    );
+    if (!confirmed) return;
+
+    const { error } = await supabase
+      .from('maintenance_invoices')
+      .delete()
+      .eq('id', invoice.id)
+      .eq('apartment_id', profile.apartment_id);
+
+    if (error) alert('Could not delete invoice: ' + error.message);
     else fetchInvoices();
   }
 
@@ -3036,8 +3390,8 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
 
   const knownFlats = Array.from(
     new Set([
-      ...users.map((u) => u.flat_number).filter(Boolean).map((f) => f.toUpperCase().trim()),
-      ...invoices.map((i) => i.flat_number).filter(Boolean).map((f) => f.toUpperCase().trim()),
+      ...users.map((u) => normalizeFlatNumber(u.flat_number)).filter(Boolean),
+      ...invoices.map((i) => normalizeFlatNumber(i.flat_number)).filter(Boolean),
     ])
   ).sort();
 
@@ -3047,9 +3401,10 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
 
     let targetFlats = [];
     if (billingMode === 'single') {
-      targetFlats = [invFlat.toUpperCase().trim()];
+      const cleanedSingle = normalizeFlatNumber(invFlat);
+      if (cleanedSingle) targetFlats = [cleanedSingle];
     } else {
-      const manualFlats = extraFlats.split(',').map((f) => f.toUpperCase().trim()).filter(Boolean);
+      const manualFlats = extraFlats.split(',').map((f) => normalizeFlatNumber(f)).filter(Boolean);
       targetFlats = Array.from(new Set([...knownFlats, ...manualFlats]));
     }
 
@@ -3062,7 +3417,7 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
     const alreadyBilled = new Set(
       invoices
         .filter((i) => i.billing_month.toLowerCase() === invMonth.trim().toLowerCase())
-        .map((i) => i.flat_number.toUpperCase().trim())
+        .map((i) => normalizeFlatNumber(i.flat_number))
     );
 
     const rowsToInsert = targetFlats
@@ -3096,8 +3451,8 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
     e.preventDefault();
     const { error } = await supabase.from('notices').insert({
       apartment_id: profile.apartment_id,
-      title: nTitle,
-      body: nBody,
+      title: nTitle.trim(),
+      body: nBody.trim(),
       priority: 'Important',
     });
     if (error) {
@@ -3111,7 +3466,11 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
   }
 
   async function resolveTicket(id) {
-    await supabase.from('helpdesk_tickets').update({ status: 'Resolved' }).eq('id', id);
+    await supabase
+      .from('helpdesk_tickets')
+      .update({ status: 'Resolved' })
+      .eq('id', id)
+      .eq('apartment_id', profile.apartment_id);
     fetchTickets();
   }
 
@@ -3139,10 +3498,10 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
                   </p>
                 </div>
                 <button
-                  onClick={() => verifyUpiPayment(inv.id)}
+                  onClick={() => verifyUpiPayment(inv)}
                   className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg shadow-sm"
                 >
-                  Verify & Mark Paid
+                  Verify & Send Receipt
                 </button>
               </div>
             ))}
@@ -3234,20 +3593,30 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
             </button>
           </form>
 
-          <div className="pt-3 border-t space-y-2 max-h-52 overflow-y-auto">
+          <div className="pt-3 border-t space-y-2 max-h-56 overflow-y-auto">
             {invoices.map((i) => (
               <div key={i.id} className="text-xs flex justify-between items-center p-2.5 bg-slate-50 rounded-xl border border-slate-100 gap-2">
-                <div>
+                <div className="min-w-0">
                   <span><strong className="text-slate-900">Flat {i.flat_number}</strong> • {i.billing_month} (₹{i.base_amount})</span>
-                  {i.razorpay_payment_id && <p className="text-[11px] font-mono text-slate-500">UTR: {i.razorpay_payment_id}</p>}
+                  {i.razorpay_payment_id && <p className="text-[11px] font-mono text-slate-500 truncate">UTR: {i.razorpay_payment_id}</p>}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {i.status === 'Verification Pending' && (
                     <button
-                      onClick={() => verifyUpiPayment(i.id)}
+                      onClick={() => verifyUpiPayment(i)}
                       className="px-2 py-0.5 bg-emerald-600 text-white rounded font-semibold"
                     >
                       Approve
+                    </button>
+                  )}
+                  {i.status === 'Paid' && (
+                    <button
+                      type="button"
+                      onClick={() => sendPaymentReceiptWhatsApp(apartment?.name, i, getFlatResidentPhone(i.flat_number))}
+                      title="Send Payment Receipt on WhatsApp"
+                      className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 rounded font-semibold"
+                    >
+                      Receipt
                     </button>
                   )}
                   <span className={`px-2 py-0.5 rounded-full font-bold ${
@@ -3259,6 +3628,16 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
                   }`}>
                     {i.status}
                   </span>
+                  {i.status !== 'Paid' && (
+                    <button
+                      type="button"
+                      onClick={() => deleteInvoice(i)}
+                      title="Delete Invoice"
+                      className="p-1 text-slate-400 hover:text-red-600 rounded"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
