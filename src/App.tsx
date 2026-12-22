@@ -306,9 +306,9 @@ async function setupUrgentDoorbellChannel() {
       id: URGENT_BELL_CHANNEL_ID,
       name: 'GateMate 15s Incoming Call Ring',
       description: 'Rings for 15 seconds when a visitor arrives at the gate',
-      importance: 5, // MAX importance heads-up alert + sound
-      visibility: 1, // Show on lockscreen
-      sound: RINGTONE_SOUND_NAME, // Plays android/app/src/main/res/raw/gate_ring_15s.wav
+      importance: 5,
+      visibility: 1,
+      sound: RINGTONE_SOUND_NAME,
       vibration: true,
       lights: true,
       lightColor: '#4F46E5',
@@ -323,9 +323,10 @@ async function registerDevicePushToken(userId, onStatusChange) {
     if (!userId) return;
     await setupUrgentDoorbellChannel();
 
+    const isFcmEnabled = import.meta.env.VITE_ENABLE_FCM === 'true';
     const PushNotifications = window?.Capacitor?.Plugins?.PushNotifications;
-    if (!PushNotifications) {
-      if (onStatusChange) onStatusChange('plugin_missing');
+    if (!isFcmEnabled || !PushNotifications) {
+      if (onStatusChange) onStatusChange('firebase_missing');
       return;
     }
 
@@ -1151,13 +1152,17 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
 
     const cleanedPhone = normalizePhoneInput(newAdminPhone);
 
-    const isolatedAuthClient = createClient(supabase.supabaseUrl, supabase.supabaseKey, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-        detectSessionInUrl: false,
-      },
-    });
+    const isolatedAuthClient = createClient(
+      supabase.supabaseUrl || import.meta.env.VITE_SUPABASE_URL,
+      supabase.supabaseKey || import.meta.env.VITE_SUPABASE_ANON_KEY,
+      {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false,
+        },
+      }
+    );
 
     const { data: signUpData, error } = await isolatedAuthClient.auth.signUp({
       email: newAdminEmail.trim(),
@@ -1444,7 +1449,7 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 3. RESIDENT DASHBOARD (WAKE-UP SYNC + PUSH DIAGNOSTIC + 15S RING) ==================== */
+/* ==================== 3. RESIDENT DASHBOARD ==================== */
 function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProfileUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
@@ -1462,15 +1467,12 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
   const [isRingingMuted, setIsRingingMuted] = useState(false);
   const [isTestRinging, setIsTestRinging] = useState(false);
 
-  // Enlarged Visitor Photo Lightbox Modal State
   const [zoomedVisitor, setZoomedVisitor] = useState(null);
 
-  // Own Phone Number Inline Edit
   const [editingMyPhone, setEditingMyPhone] = useState(false);
   const [myPhoneDraft, setMyPhoneDraft] = useState(profile.phone_number || '');
   const [savingMyPhone, setSavingMyPhone] = useState(false);
 
-  // UPI Payment Modal State
   const [activePayInvoice, setActivePayInvoice] = useState(null);
   const [utrInput, setUtrInput] = useState('');
   const [submittingUtr, setSubmittingUtr] = useState(false);
@@ -1496,7 +1498,6 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
   useEffect(() => {
     loadAllData();
 
-    // Immediately sync visitors when phone unlocks or app comes to foreground
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         fetchVisitors();
@@ -1944,7 +1945,6 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
 
   return (
     <div className="space-y-5 sm:space-y-6">
-      {/* 2x2 Responsive Grid on Mobile, Single Row on Desktop */}
       <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 bg-white p-2 rounded-2xl shadow-sm border border-indigo-100">
         {[
           { id: 'gate', label: `Gate & Visitors (${pendingVisitors.length})`, icon: Shield },
@@ -1973,7 +1973,6 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
       {tab === 'gate' && (
         <div className="grid md:grid-cols-3 gap-6">
           <div className="space-y-6 h-fit">
-            {/* Pre-Approve Visitor Card */}
             <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80 border-t-4 border-t-indigo-600">
               <div className="flex items-center justify-between gap-2 mb-3">
                 <h3 className="font-bold text-slate-800 flex items-center gap-2">
@@ -1994,7 +1993,6 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
                 </button>
               </div>
 
-              {/* Background Push Notification Status Strip */}
               <div className="mb-3 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-[11px]">
                 <span className="text-slate-600">
                   Closed-App Ring:{' '}
@@ -2032,7 +2030,6 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
               </form>
             </div>
 
-            {/* My Flat Members Approval & Management Card (With Phone Numbers) */}
             <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/80 border-t-4 border-t-violet-600 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="font-bold text-slate-800 flex items-center gap-2 text-sm">
@@ -2302,7 +2299,6 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
         </div>
       )}
 
-      {/* Enlarged Visitor Photo Lightbox Modal */}
       {zoomedVisitor && (
         <div
           onClick={() => setZoomedVisitor(null)}
@@ -2458,7 +2454,6 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
         </div>
       )}
 
-      {/* Direct Society UPI Payment & UTR Submission Modal */}
       {activePayInvoice && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
@@ -2689,7 +2684,7 @@ function ResidentDashboard({ profile, apartment, pushStatus, onRetryPush, onProf
   );
 }
 
-/* ==================== 4. SECURITY GUARD DASHBOARD (APARTMENT-FILTERED REALTIME + STORAGE UPLOAD) ==================== */
+/* ==================== 4. SECURITY GUARD DASHBOARD ==================== */
 function SecurityDashboard({ profile }) {
   const storageKey = `gatemate_guard_draft_${profile.apartment_id}`;
 
@@ -2989,7 +2984,6 @@ function SecurityDashboard({ profile }) {
           <form onSubmit={logSpotVisitor} className="space-y-3">
             <input type="text" required placeholder="Visitor Name" value={vName} onChange={(e) => setVName(e.target.value)} className="w-full px-3 py-2 border rounded-lg text-sm" />
 
-            {/* Registered Flat Dropdown + Manual Fallback */}
             {!isManualFlat ? (
               <div className="space-y-2">
                 <select
@@ -3016,7 +3010,6 @@ function SecurityDashboard({ profile }) {
                   <option value="__MANUAL__">+ Enter flat number manually...</option>
                 </select>
 
-                {/* One-Tap Intercom Voice Call Strip for Selected Flat */}
                 {selectedFlatObj && selectedFlatObj.members.some((m) => m.phone_number) && (
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
                     <p className="text-[10px] font-bold uppercase text-slate-500">
@@ -3964,4 +3957,4 @@ function AdminDashboard({ profile, apartment, onApartmentUpdated }) {
       </div>
     </div>
   );
-}   
+}
