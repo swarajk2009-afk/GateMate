@@ -16,8 +16,11 @@ const DEFAULT_SLOTS = [
 ];
 const DEFAULT_CATEGORIES = ['Plumbing', 'Electrical', 'Housekeeping', 'Lift / Common Area'];
 
-const URGENT_BELL_CHANNEL_ID = 'gatemate_urgent_doorbell';
+const URGENT_BELL_CHANNEL_ID = 'gatemate_call_ring_30s_v4';
+const RINGTONE_SOUND_NAME = 'gate_ring_30s';
 let sharedAudioCtx = null;
+let activeRingInterval = null;
+let activeRingTimeout = null;
 
 function shareNoticeToWhatsApp(apartmentName, title, body) {
   const message =
@@ -101,13 +104,13 @@ function playDoorbellChime() {
     const ctx = sharedAudioCtx;
     const now = ctx.currentTime;
 
-    // Dynamics compressor + full master gain for maximum phone speaker loudness
+    // Dynamics compressor + full gain for maximum phone speaker loudness
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.setValueAtTime(-12, now);
-    compressor.knee.setValueAtTime(10, now);
-    compressor.ratio.setValueAtTime(8, now);
-    compressor.attack.setValueAtTime(0.003, now);
-    compressor.release.setValueAtTime(0.15, now);
+    compressor.threshold.setValueAtTime(-10, now);
+    compressor.knee.setValueAtTime(8, now);
+    compressor.ratio.setValueAtTime(10, now);
+    compressor.attack.setValueAtTime(0.002, now);
+    compressor.release.setValueAtTime(0.1, now);
 
     const masterGain = ctx.createGain();
     masterGain.gain.setValueAtTime(1.0, now);
@@ -115,52 +118,78 @@ function playDoorbellChime() {
     compressor.connect(masterGain);
     masterGain.connect(ctx.destination);
 
-    // Loud double "Ding-Dong, Ding-Dong" chimes with bright octave harmonics
-    const chimes = [
-      { freq: 987.77, start: 0.0, duration: 0.42 },   // B5 (Ding)
-      { freq: 783.99, start: 0.32, duration: 0.55 },  // G5 (Dong)
-      { freq: 987.77, start: 0.95, duration: 0.42 },  // B5 (Ding)
-      { freq: 783.99, start: 1.27, duration: 0.65 },  // G5 (Dong)
-    ];
+    // Option 33: Modern Smartphone "Reflection" Arpeggio
+    const notes = [783.99, 1174.66, 1567.98, 1760.0, 1975.53, 1567.98];
 
-    chimes.forEach(({ freq, start, duration }) => {
-      // Primary bell tone
+    notes.forEach((freq, i) => {
+      const start = now + i * 0.14;
+      const duration = 0.45;
+
+      // Primary chime tone
       const oscMain = ctx.createOscillator();
       const gainMain = ctx.createGain();
-      oscMain.type = 'triangle';
-      oscMain.frequency.setValueAtTime(freq, now + start);
+      oscMain.type = 'sine';
+      oscMain.frequency.setValueAtTime(freq, start);
 
-      gainMain.gain.setValueAtTime(0.001, now + start);
-      gainMain.gain.linearRampToValueAtTime(0.95, now + start + 0.015);
-      gainMain.gain.exponentialRampToValueAtTime(0.001, now + start + duration);
+      gainMain.gain.setValueAtTime(0.001, start);
+      gainMain.gain.linearRampToValueAtTime(0.95, start + 0.01);
+      gainMain.gain.exponentialRampToValueAtTime(0.001, start + duration);
 
       oscMain.connect(gainMain);
       gainMain.connect(compressor);
-      oscMain.start(now + start);
-      oscMain.stop(now + start + duration + 0.05);
+      oscMain.start(start);
+      oscMain.stop(start + duration + 0.04);
 
-      // Octave overtone to boost perceived loudness on small mobile speakers
+      // Bright octave harmonic overtone for clear mobile speaker projection
       const oscOvertone = ctx.createOscillator();
       const gainOvertone = ctx.createGain();
       oscOvertone.type = 'sine';
-      oscOvertone.frequency.setValueAtTime(freq * 2, now + start);
+      oscOvertone.frequency.setValueAtTime(freq * 2.0, start);
 
-      gainOvertone.gain.setValueAtTime(0.001, now + start);
-      gainOvertone.gain.linearRampToValueAtTime(0.45, now + start + 0.01);
-      gainOvertone.gain.exponentialRampToValueAtTime(0.001, now + start + duration * 0.7);
+      gainOvertone.gain.setValueAtTime(0.001, start);
+      gainOvertone.gain.linearRampToValueAtTime(0.95 * 0.45, start + 0.008);
+      gainOvertone.gain.exponentialRampToValueAtTime(0.001, start + duration * 0.65);
 
       oscOvertone.connect(gainOvertone);
       gainOvertone.connect(compressor);
-      oscOvertone.start(now + start);
-      oscOvertone.stop(now + start + duration + 0.05);
+      oscOvertone.start(start);
+      oscOvertone.stop(start + duration + 0.04);
     });
 
     if (navigator.vibrate) {
-      navigator.vibrate([500, 150, 500, 150, 700]);
+      navigator.vibrate([500, 150, 500, 300]);
     }
   } catch (err) {
     console.warn('Audio ring blocked until first user tap:', err);
   }
+}
+
+function stopGateRing() {
+  if (activeRingInterval) {
+    clearInterval(activeRingInterval);
+    activeRingInterval = null;
+  }
+  if (activeRingTimeout) {
+    clearTimeout(activeRingTimeout);
+    activeRingTimeout = null;
+  }
+  if (navigator.vibrate) {
+    navigator.vibrate(0);
+  }
+}
+
+function start30SecGateRing(minDurationMs = 16000) {
+  stopGateRing();
+  playDoorbellChime();
+
+  // Repeat Option 33 every 1.6s continuously for at least 30 seconds
+  activeRingInterval = setInterval(() => {
+    playDoorbellChime();
+  }, 1600);
+
+  activeRingTimeout = setTimeout(() => {
+    stopGateRing();
+  }, minDurationMs);
 }
 
 async function setupUrgentDoorbellChannel() {
@@ -171,11 +200,11 @@ async function setupUrgentDoorbellChannel() {
     await LocalNotifications.requestPermissions();
     await LocalNotifications.createChannel({
       id: URGENT_BELL_CHANNEL_ID,
-      name: 'GateMate Urgent Visitor Doorbell',
-      description: 'Loud full-priority ring alerts when a visitor arrives at the main gate',
-      importance: 5, // MAX importance: heads-up alert + loud sound
-      visibility: 1, // Show full details on lockscreen
-      sound: 'doorbell_loud.wav', // Uses bundled raw sound or falls back to default ringtone
+      name: 'GateMate 30s Incoming Call Ring',
+      description: 'Rings continuously for at least 30 seconds when a visitor arrives at the gate',
+      importance: 5, // MAX importance heads-up alert
+      visibility: 1, // Visible on lockscreen
+      sound: RINGTONE_SOUND_NAME, // Plays android/app/src/main/res/raw/gate_ring_30s.mp3 (or system default)
       vibration: true,
       lights: true,
       lightColor: '#4F46E5',
@@ -211,14 +240,14 @@ async function registerDevicePushToken(userId) {
       }
     });
 
-    // Ring loudly if a push arrives while app is in foreground
+    // Ring for at least 30 seconds when a push notification arrives
     PushNotifications.addListener('pushNotificationReceived', () => {
-      playDoorbellChime();
+      start30SecGateRing(16000);
     });
 
-    // Ring loudly when user taps the background/lockscreen notification
+    // Ring for at least 30 seconds when user taps the background/lockscreen notification
     PushNotifications.addListener('pushNotificationActionPerformed', () => {
-      playDoorbellChime();
+      start30SecGateRing(16000);
     });
 
     await PushNotifications.register();
@@ -238,11 +267,12 @@ async function triggerAndroidGateNotification(visitor) {
       notifications: [
         {
           id: Math.floor(Date.now() % 1000000),
-          title: `🔔 Visitor at Gate: ${visitor.visitor_name}`,
+          title: `📞 Gate Call: ${visitor.visitor_name}`,
           body: `${visitor.visitor_type} waiting for Flat ${visitor.flat_number}. Tap to Approve or Deny.`,
           channelId: URGENT_BELL_CHANNEL_ID,
           schedule: { at: new Date(Date.now() + 100), allowWhileIdle: true },
-          sound: 'doorbell_loud.wav',
+          sound: RINGTONE_SOUND_NAME,
+          ongoing: true, // Keeps notification active on lockscreen until resident responds
           smallIcon: 'ic_launcher',
         },
       ],
@@ -284,7 +314,10 @@ export default function App() {
       }
     });
 
-    return () => subscription.unsubscribe();
+    return () => {
+      stopGateRing();
+      subscription.unsubscribe();
+    };
   }, []);
 
   async function fetchAllApartments() {
@@ -403,6 +436,7 @@ export default function App() {
   }
 
   async function handleSignOut() {
+    stopGateRing();
     setIsEditingName(false);
     await supabase.auth.signOut();
   }
@@ -1240,7 +1274,7 @@ function SuperDevDashboard({ apartmentsList, refreshApartments }) {
   );
 }
 
-/* ==================== 3. RESIDENT DASHBOARD (LOUD DOORBELL + PHOTO POPUP + PHONE + POLLS + UPI) ==================== */
+/* ==================== 3. RESIDENT DASHBOARD (30-SEC RINGTONE + PHOTO POPUP + PHONE + POLLS + UPI) ==================== */
 function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   const amenitiesList = apartment?.amenities?.length ? apartment.amenities : DEFAULT_AMENITIES;
   const slotsList = apartment?.amenity_slots?.length ? apartment.amenity_slots : DEFAULT_SLOTS;
@@ -1297,7 +1331,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
           fetchVisitors();
           if (payload.new?.status === 'Pending') {
             setIsRingingMuted(false);
-            playDoorbellChime();
+            start30SecGateRing(16000);
             triggerAndroidGateNotification(payload.new);
           }
         }
@@ -1308,24 +1342,22 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
         () => fetchVisitors()
       )
       .subscribe();
-    return () => supabase.removeChannel(channel);
+    return () => {
+      stopGateRing();
+      supabase.removeChannel(channel);
+    };
   }, [profile.flat_number, profile.apartment_id]);
 
   const pendingVisitors = visitors.filter((v) => v.status === 'Pending');
 
   useEffect(() => {
-    if (pendingVisitors.length === 0) {
-      setIsRingingMuted(false);
+    if (pendingVisitors.length === 0 || isRingingMuted) {
+      stopGateRing();
       return;
     }
-    if (isRingingMuted) return;
 
-    playDoorbellChime();
-    const ringInterval = setInterval(() => {
-      playDoorbellChime();
-    }, 2400);
-
-    return () => clearInterval(ringInterval);
+    start30SecGateRing(16000);
+    return () => stopGateRing();
   }, [pendingVisitors.length, isRingingMuted]);
 
   async function loadAllData() {
@@ -1490,6 +1522,7 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
   }
 
   async function updateVisitorStatus(id, status) {
+    stopGateRing();
     await supabase.from('visitor_logs').update({ status }).eq('id', id);
     if (zoomedVisitor?.id === id) {
       setZoomedVisitor(null);
@@ -1668,12 +1701,12 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                 </h3>
                 <button
                   type="button"
-                  onClick={playDoorbellChime}
-                  title="Test Loud Doorbell Ring & Unlock Audio"
+                  onClick={() => start30SecGateRing(16000)}
+                  title="Test 30-Second Ringtone & Unlock Audio"
                   className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold rounded-lg border border-indigo-200"
                 >
                   <Volume2 className="w-3.5 h-3.5" />
-                  <span>Test Loud Ring</span>
+                  <span>Test Ring</span>
                 </button>
               </div>
               <form onSubmit={createPreApproval} className="space-y-3">
@@ -1845,7 +1878,12 @@ function ResidentDashboard({ profile, apartment, onProfileUpdated }) {
                   </h4>
                   <button
                     type="button"
-                    onClick={() => setIsRingingMuted(!isRingingMuted)}
+                    onClick={() => {
+                      const nextMute = !isRingingMuted;
+                      setIsRingingMuted(nextMute);
+                      if (nextMute) stopGateRing();
+                      else start30SecGateRing(16000);
+                    }}
                     className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg border transition ${
                       isRingingMuted
                         ? 'bg-slate-800 text-white border-slate-800'
