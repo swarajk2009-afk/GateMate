@@ -65,7 +65,6 @@ jobs:
           rm -rf android
           ./node_modules/.bin/cap add android
 
-          # Copy google-services.json BEFORE cap sync so Gradle configures Firebase properly
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s\n' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
             echo "Copied google-services.json into android/app/"
@@ -73,7 +72,6 @@ jobs:
 
           ./node_modules/.bin/cap sync android
 
-          # Generate 15-Second Option 33 Ringtone WAV in res/raw/gate_ring_15s.wav
           mkdir -p android/app/src/main/res/raw
           python3 - << 'EOF'
           import wave, struct, math
@@ -97,7 +95,6 @@ jobs:
                   f.writeframes(struct.pack("<h", sample))
           EOF
 
-          # Update AndroidManifest.xml with permissions & UPI/DIAL queries
           MANIFEST=$(find android -name "AndroidManifest.xml" | grep "src/main" | head -n 1)
           echo "Updating manifest: $MANIFEST"
           sed -i 's/<\/manifest>/<uses-permission android:name="android.permission.CAMERA" \/><uses-permission android:name="android.permission.VIBRATE" \/><uses-permission android:name="android.permission.POST_NOTIFICATIONS" \/><uses-permission android:name="android.permission.WAKE_LOCK" \/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" \/><uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" \/><queries><intent><action android:name="android.intent.action.VIEW" \/><data android:scheme="upi" \/><\/intent><intent><action android:name="android.intent.action.VIEW" \/><data android:scheme="https" \/><\/intent><intent><action android:name="android.intent.action.DIAL" \/><\/intent><\/queries><\/manifest>/' "$MANIFEST"
@@ -106,7 +103,6 @@ jobs:
             sed -i 's/<\/application>/<meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="gatemate_call_ring_15s_v6" \/><\/application>/' "$MANIFEST"
           fi
 
-          # Update MainActivity.java for WebView camera permissions
           MAIN_ACT=$(find android -name "MainActivity.java" | head -n 1)
           echo "Updating MainActivity: $MAIN_ACT"
           cat << 'EOF' > "$MAIN_ACT"
